@@ -38,7 +38,9 @@ class PostgreSQLIndividualAlertStore:
         # Fresh per-installation grant and rank, not a cached account entitlement.
         # Deny any ambiguous owned token, even when the other registration is disabled.
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute('''WITH ranked AS (
+            from app.billing.subscription_installation_access import review_uid
+            review = review_uid()
+            query = '''WITH ranked AS (
                 SELECT coin_id, intent, position_side, row_number() OVER
                     (ORDER BY created_at, coin_id) AS rn
                 FROM cryptoradar_individual_monitoring_assets
@@ -74,11 +76,15 @@ class PostgreSQLIndividualAlertStore:
             ) SELECT installation_id, fcm_token, platform, enabled, firebase_installation_id
               FROM eligible WHERE CASE WHEN pro THEN %s AND rn <= %s
                                          ELSE %s AND rn <= %s END
-              ORDER BY installation_id''',
-                (self.scope, asset.uid, self.reader.subscription_scope, self.reader.package,
+              ORDER BY installation_id'''
+            params = (self.scope, asset.uid, self.reader.subscription_scope, self.reader.package,
                  self.reader.push_scope, asset.uid, asset.coin_id, asset.intent, asset.side,
                  self.config.pro.automatic_market_alerts, self.config.pro.monitored_asset_limit,
-                 self.config.free.automatic_market_alerts, self.config.free.monitored_asset_limit))
+                 self.config.free.automatic_market_alerts, self.config.free.monitored_asset_limit)
+            if review is not None:
+                query = query.replace(') AS pro', ') OR o.firebase_auth_uid = %s AS pro', 1)
+                params = params[:4] + (review,) + params[4:]
+            cur.execute(query, params)
             return tuple(PushDevice(*row) for row in cur.fetchall())
 
     def reserve(self, asset, settings, decision):

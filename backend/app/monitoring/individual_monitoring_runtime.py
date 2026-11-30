@@ -45,7 +45,9 @@ class ActiveWatchlistReader:
         connection = factory(self.reader.url)
         try:
             with connection.cursor() as cursor:
-                cursor.execute('''WITH ranked AS (
+                from app.billing.subscription_installation_access import review_uid
+                review = review_uid()
+                query = '''WITH ranked AS (
                     SELECT a.firebase_auth_uid, a.coin_id, a.symbol, a.intent, a.position_side,
                         row_number() OVER (PARTITION BY a.firebase_auth_uid ORDER BY a.created_at, a.coin_id) AS rn
                     FROM cryptoradar_individual_monitoring_assets a WHERE a.scope_key = %s
@@ -68,10 +70,20 @@ class ActiveWatchlistReader:
                 ) SELECT r.firebase_auth_uid, r.coin_id, r.symbol, r.intent, r.position_side FROM ranked r
                   LEFT JOIN entitled e ON e.firebase_auth_uid = r.firebase_auth_uid
                   WHERE r.rn <= CASE WHEN e.firebase_auth_uid IS NULL THEN %s ELSE %s END
-                  ORDER BY r.firebase_auth_uid, r.rn''', (
+                  ORDER BY r.firebase_auth_uid, r.rn'''
+                params = (
                     self.scope, self.reader.push_scope, self.reader.subscription_scope,
                     self.reader.package, self.config.free.monitored_asset_limit,
-                    self.config.pro.monitored_asset_limit))
+                    self.config.pro.monitored_asset_limit)
+                if review is not None:
+                    query = query.replace(') SELECT r.firebase_auth_uid', ''' UNION SELECT o.firebase_auth_uid
+                        FROM cryptoradar_push_installation_owners o
+                        JOIN cryptoradar_push_devices d ON d.scope_key=o.scope_key
+                          AND d.installation_id=o.installation_id
+                        WHERE o.scope_key=%s AND o.firebase_auth_uid=%s AND d.enabled
+                    ) SELECT r.firebase_auth_uid''')
+                    params = params[:4] + (self.reader.push_scope, review) + params[4:]
+                cursor.execute(query, params)
                 return tuple(ActiveAsset(*row) for row in cursor.fetchall())
         finally:
             connection.close()

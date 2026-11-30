@@ -7,6 +7,14 @@ import os
 from fastapi import HTTPException
 
 
+def review_uid():
+    """Server-only opt-in; no purchase or client-provided entitlement."""
+    uid = os.getenv("CRYPTORADAR_REVIEW_UID", "").strip()
+    if os.getenv("CRYPTORADAR_REVIEW_ACCESS_ENABLED", "").strip().lower() != "true":
+        return None
+    return uid if 0 < len(uid) <= 128 else None
+
+
 class InstallationGrantReader:
     def __init__(self, *, database_url, push_scope, subscription_scope,
                  package_name, connection_factory=None):
@@ -53,6 +61,14 @@ class InstallationGrantReader:
                 if digest is not None:
                     sql += ' AND g.purchase_token_hash = %s'
                     params += (digest,)
+                review = review_uid() if purchase_token is None else None
+                if review is not None and uid == review:
+                    sql += ''') OR EXISTS (SELECT 1 FROM cryptoradar_push_installation_owners o
+                        JOIN cryptoradar_push_devices d ON d.scope_key=o.scope_key
+                          AND d.installation_id=o.installation_id
+                        WHERE o.scope_key=%s AND o.installation_id=%s
+                          AND o.firebase_auth_uid=%s AND d.enabled'''
+                    params += (self.push_scope, installation_id, review)
                 cursor.execute(sql + ')', params)
                 row = cursor.fetchone()
                 return bool(row and row[0] is True)
