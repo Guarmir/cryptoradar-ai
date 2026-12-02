@@ -4,7 +4,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 INTERVAL = 86400
 RETRY_INTERVAL = 300
 LOCK_KEY = 73482025190

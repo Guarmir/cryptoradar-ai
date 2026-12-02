@@ -1,3 +1,4 @@
+import os
 from threading import Lock
 from typing import Any, Callable, Optional
 
@@ -64,6 +65,7 @@ class FirebaseAdminPushSender(
                 destination_type="token",
                 destination=device.fcm_token,
                 message=message,
+                localize_android=device.platform == "android",
             )
 
         return PushSendResult(
@@ -79,25 +81,38 @@ class FirebaseAdminPushSender(
         destination_type: str,
         destination: str,
         message: PushNotificationMessage,
+        localize_android: bool = False,
     ) -> PushSendResult:
         try:
-            notification = (
-                messaging.Notification(
-                    title=message.title,
-                    body=message.body,
-                )
+            data = dict(message.data)
+            priority = data.get("priority")
+            expected_title = {
+                "regular": "CryptoRadar — Monitoramento",
+                "emergency": "CryptoRadar — Alerta prioritário",
+            }.get(priority)
+            localized = (
+                localize_android
+                and os.getenv("CRYPTORADAR_ANDROID_ALERT_LOCALIZATION_ENABLED", "").strip().lower() == "true"
+                and data.get("type") == "individual_monitoring"
+                and expected_title is not None
+                and message.title == expected_title
+                and message.body == "Abra o aplicativo para conferir o monitoramento."
             )
-
-            message_arguments = {
-                "notification":
-                    notification,
-                "data":
-                    dict(
-                        message.data,
+            message_arguments = {"data": data, destination_type: destination}
+            if localized:
+                data["alert_locale_version"] = "1"
+                title_key = ("cr_individual_emergency_title" if priority == "emergency"
+                             else "cr_individual_regular_title")
+                message_arguments["android"] = messaging.AndroidConfig(
+                    notification=messaging.AndroidNotification(
+                        title_loc_key=title_key,
+                        body_loc_key="cr_individual_alert_body",
                     ),
-                destination_type:
-                    destination,
-            }
+                )
+            else:
+                message_arguments["notification"] = messaging.Notification(
+                    title=message.title, body=message.body,
+                )
 
             firebase_message = (
                 messaging.Message(
@@ -170,7 +185,6 @@ class FirebaseAdminPushSender(
         ):
             return self._messaging_module
 
-        from firebase_admin import messaging
 
         return messaging
 
