@@ -187,7 +187,8 @@ def create_runtime():
         from app.monitoring.individual_alert_delivery import IndividualAlertDelivery, PostgreSQLIndividualAlertStore
         from app.push.firebase_admin_push_sender import FirebaseAdminPushSender
         delivery = IndividualAlertDelivery(store=PostgreSQLIndividualAlertStore(
-            access=service.access, scope_key=scope), sender=FirebaseAdminPushSender())
+            access=service.access, scope_key=scope), sender=FirebaseAdminPushSender(),
+            history_enabled=os.getenv("CRYPTORADAR_INDIVIDUAL_ALERT_HISTORY_ENABLED", "").strip().lower() == "true")
     return IndividualMonitoringRuntime(reader=ActiveWatchlistReader(access=service.access,
         scope_key=scope), provider=CoinGeckoMonitoringMarketDataProvider(), alert_delivery=delivery)
 
