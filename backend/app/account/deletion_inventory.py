@@ -31,6 +31,9 @@ def inventory(connection, uid: str) -> dict[str, int]:
                 result[name] = int(cursor.fetchone()[0])
             for table in _UID_TABLES:
                 count(table, f'SELECT count(*) FROM cryptoradar_{table} WHERE firebase_auth_uid = %s', (uid,))
+            # Migration 025 may not yet exist during a staged deployment.
+            if connection.execute("SELECT to_regclass('cryptoradar_individual_alert_events') IS NOT NULL").fetchone()[0] is True:
+                count('individual_alert_events', 'SELECT count(*) FROM cryptoradar_individual_alert_events WHERE firebase_auth_uid = %s', (uid,))
             for table in _INSTALLATION_TABLES:
                 count(table, f'SELECT count(*) FROM cryptoradar_{table} d ' + _OWNER_JOIN, (uid,))
             count('fcm_enrollment_uid_limits', '''SELECT count(*) FROM cryptoradar_fcm_enrollment_limits

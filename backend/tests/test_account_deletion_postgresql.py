@@ -10,7 +10,7 @@ import pytest
 
 from app.account.deletion_inventory import inventory
 from app.account.deletion_service import execute_account_deletion
-from app.account.deletion_store import DeletionBlocked
+from app.account.deletion_store import DeletionBlocked, purge_expired_alert_events
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def db():
         try:
             conn.execute(sql.SQL('SET search_path TO {}, pg_catalog').format(schema))
             root = Path(__file__).resolve().parents[1] / 'migrations'
-            for prefix in ('002', '003', '004', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024'):
+            for prefix in ('002', '003', '004', '013', '014', '015', '016', '017', '018', '019', '020', '021', '022', '023', '024', '025'):
                 paths = list(root.glob(prefix + '_*.sql'))
                 assert len(paths) == 1, prefix
                 conn.execute(paths[0].read_text(encoding='utf-8-sig'))
@@ -54,6 +54,15 @@ def seed(db, uid, device, commercial=False):
         db.execute("INSERT INTO cryptoradar_google_play_subscriptions (scope_key, purchase_token_hash, firebase_auth_uid, package_name, product_id, subscription_state, acknowledgement_state, expires_at) VALUES ('test', %s, %s, 'test.package', 'test.product', 'ACTIVE', 'ACKNOWLEDGED', NOW() + INTERVAL '1 day')", (digest, uid))
         db.execute("INSERT INTO cryptoradar_subscription_installation_grants VALUES ('test', %s, %s, 'test', %s, NOW() + INTERVAL '1 day')", (device, uid, digest))
         db.execute("INSERT INTO cryptoradar_subscription_refresh_tokens (subscription_scope, package_name, purchase_token_hash, firebase_auth_uid, encrypted_token) VALUES ('test', 'test.package', %s, %s, 'synthetic')", (digest, uid))
+    for scope in ('test', 'other-scope'):
+        db.execute("""INSERT INTO cryptoradar_individual_alert_events
+            (scope_key, firebase_auth_uid, event_id, coin_id, symbol, intent, kind,
+             interpretation, previous_price_usd, observed_price_usd, change_percent,
+             previous_observed_at, observed_at, threshold_percent, alert_interval_minutes,
+             emergency_alert_enabled, source)
+            VALUES (%s, %s, %s, 'bitcoin', 'BTC', 'opportunity', 'regular',
+                    'upward_movement', 100, 101, 1, NOW() - INTERVAL '1 minute', NOW(),
+                    0.5, 30, TRUE, 'coingecko')""", (scope, uid, uuid4()))
     db.commit()
 
 
@@ -67,10 +76,17 @@ def test_real_postgresql_deletion(db, commercial):
     seed(db, 'test-A', 'device-A', commercial)
     seed(db, 'test-B', 'device-B', commercial)
     other = inventory(db, 'test-B')
+    assert other['individual_alert_events'] == 2
+    assert inventory(db, 'test-A')['individual_alert_events'] == 2
     identity = Mock()  # Real PostgreSQL; Firebase deliberately simulated.
     execute(db, identity, commercial)
     assert not any(inventory(db, 'test-A').values())
     assert inventory(db, 'test-B') == other
+    # Expiry removes only old events; the other scope's recent history survives.
+    db.execute("UPDATE cryptoradar_individual_alert_events SET created_at = NOW() - INTERVAL '91 days' WHERE firebase_auth_uid = 'test-B' AND scope_key = 'other-scope'")
+    db.commit()
+    assert purge_expired_alert_events(db, confirmation='PURGE_EXPIRED_ALERT_EVENTS', maintenance_confirmed=True) == 1
+    assert inventory(db, 'test-B')['individual_alert_events'] == 1
     identity.disable_and_revoke.assert_called_once_with('test-A')
     identity.delete_and_verify.assert_called_once_with('test-A')
     assert db.execute("SELECT count(*) FROM cryptoradar_push_devices WHERE installation_id='device-A'").fetchone()[0] == 0

@@ -52,6 +52,9 @@ def delete_account_data(connection, uid: str, *, confirmation: str,
                 cryptoradar_subscription_installation_grants,
                 cryptoradar_subscription_refresh_tokens
                 IN SHARE ROW EXCLUSIVE MODE''')
+            has_alert_history = connection.execute("SELECT to_regclass('cryptoradar_individual_alert_events') IS NOT NULL").fetchone()[0] is True
+            if has_alert_history:
+                cur.execute('LOCK TABLE cryptoradar_individual_alert_events IN SHARE ROW EXCLUSIVE MODE')
             cur.execute('''SELECT count(*) FROM cryptoradar_subscription_installation_grants g
                 LEFT JOIN cryptoradar_push_installation_owners o
                 ON o.scope_key = g.push_scope AND o.installation_id = g.installation_id
@@ -92,6 +95,8 @@ def delete_account_data(connection, uid: str, *, confirmation: str,
                     cur.execute(f'SELECT count(*) FROM cryptoradar_{table} WHERE firebase_auth_uid = %s', (uid,))
                     if cur.fetchone()[0]:
                         raise DeletionBlocked('Registro comercial exige tratamento especifico')
+            if has_alert_history:
+                remove('individual_alert_events', 'DELETE FROM cryptoradar_individual_alert_events WHERE firebase_auth_uid = %s', (uid,))
             remove('individual_monitoring_assets', '''DELETE FROM cryptoradar_individual_monitoring_assets
                 WHERE firebase_auth_uid = %s''', (uid,))
             remove('fcm_possession_challenges', '''DELETE FROM cryptoradar_fcm_possession_challenges
@@ -113,6 +118,8 @@ def delete_account_data(connection, uid: str, *, confirmation: str,
             if commercial_review_confirmed is True:
                 verify_tables += ('google_play_subscriptions', 'subscription_refresh_tokens',
                                   'subscription_installation_grants')
+            if has_alert_history:
+                verify_tables += ('individual_alert_events',)
             for table in verify_tables:
                 cur.execute(f'SELECT count(*) FROM cryptoradar_{table} WHERE firebase_auth_uid = %s', (uid,))
                 if cur.fetchone()[0]:
@@ -141,6 +148,33 @@ def purge_expired_purchase_claims(connection, *, confirmation: str,
             cur.execute('LOCK TABLE cryptoradar_google_play_subscriptions IN SHARE ROW EXCLUSIVE MODE')
             cur.execute('LOCK TABLE cryptoradar_deleted_purchase_claims IN SHARE ROW EXCLUSIVE MODE')
             cur.execute('DELETE FROM cryptoradar_deleted_purchase_claims WHERE retain_until <= NOW()')
+            count = cur.rowcount
+        connection.commit()
+        return count
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+ALERT_HISTORY_RETENTION_DAYS = 90
+
+
+def purge_expired_alert_events(connection, *, confirmation: str,
+                               maintenance_confirmed: bool = False) -> int:
+    """Offline maintenance only; fixed proposed 90-day maximum active history.
+
+    Caller verifies database, backup and retention policy; all writers stopped.
+    No automatic scheduler and no impact on alert cooldown timestamps.
+    """
+    if (confirmation != 'PURGE_EXPIRED_ALERT_EVENTS'
+            or maintenance_confirmed is not True or connection.autocommit):
+        raise DeletionBlocked('Confirmacao de limpeza obrigatoria')
+    try:
+        with connection.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout = '5s'")
+            cur.execute("SET LOCAL statement_timeout = '30s'")
+            cur.execute('LOCK TABLE cryptoradar_individual_alert_events IN SHARE ROW EXCLUSIVE MODE')
+            cur.execute("DELETE FROM cryptoradar_individual_alert_events WHERE created_at <= NOW() - (%s * INTERVAL '1 day')", (ALERT_HISTORY_RETENTION_DAYS,))
             count = cur.rowcount
         connection.commit()
         return count
