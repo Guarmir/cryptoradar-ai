@@ -41,10 +41,14 @@ class ActiveWatchlistReader:
         factory = self.factory
         if factory is None:
             import psycopg
-            factory = lambda url: psycopg.connect(url, connect_timeout=10, options='-c statement_timeout=10000')
+            factory = lambda url: psycopg.connect(url, connect_timeout=10)
         connection = factory(self.reader.url)
         try:
             with connection.cursor() as cursor:
+                # Neon pooled connections reject statement_timeout at startup.
+                # Default psycopg connections start an implicit transaction.
+                if self.factory is None:
+                    cursor.execute("SET LOCAL statement_timeout = '10s'")
                 from app.billing.subscription_installation_access import review_uid
                 review = review_uid()
                 query = '''WITH ranked AS (

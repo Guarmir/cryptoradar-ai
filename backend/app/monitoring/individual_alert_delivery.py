@@ -20,11 +20,13 @@ class PostgreSQLIndividualAlertStore:
         if self.factory is not None:
             return self.factory(self.reader.url)
         import psycopg
-        return psycopg.connect(self.reader.url, connect_timeout=10,
-                               options='-c statement_timeout=10000')
+        return psycopg.connect(self.reader.url, connect_timeout=10)
 
     def load_settings(self, asset):
         with self._connect() as conn, conn.cursor() as cur:
+            # Limit the current transaction, not the pooled startup packet.
+            if self.factory is None:
+                cur.execute("SET LOCAL statement_timeout = '10s'")
             cur.execute('''SELECT alert_interval_minutes, emergency_alert_enabled,
                 last_regular_alert_at, last_emergency_alert_at
                 FROM cryptoradar_individual_monitoring_assets
@@ -38,6 +40,9 @@ class PostgreSQLIndividualAlertStore:
         # Fresh per-installation grant and rank, not a cached account entitlement.
         # Deny any ambiguous owned token, even when the other registration is disabled.
         with self._connect() as conn, conn.cursor() as cur:
+            # Limit the current transaction, not the pooled startup packet.
+            if self.factory is None:
+                cur.execute("SET LOCAL statement_timeout = '10s'")
             from app.billing.subscription_installation_access import review_uid
             review = review_uid()
             query = '''WITH ranked AS (
@@ -96,6 +101,9 @@ class PostgreSQLIndividualAlertStore:
         else:
             raise ValueError('Unknown alert kind.')
         with self._connect() as conn, conn.cursor() as cur:
+            # Limit the current transaction, not the pooled startup packet.
+            if self.factory is None:
+                cur.execute("SET LOCAL statement_timeout = '10s'")
             cur.execute(f'''UPDATE cryptoradar_individual_monitoring_assets
                 SET {column} = %s
                 WHERE scope_key = %s AND firebase_auth_uid = %s AND coin_id = %s
