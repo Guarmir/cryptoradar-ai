@@ -32,6 +32,7 @@ from app.services.routes.subscription_router import (
     create_subscription_router,
 )
 from app.services.routes.legal_router import create_legal_router
+from app.services.routes.individual_alert_history_router import create_individual_alert_history_router
 
 
 app = FastAPI(
@@ -85,6 +86,7 @@ app.include_router(
 app.include_router(create_installation_router())
 app.include_router(create_individual_monitoring_router())
 app.include_router(create_legal_router())
+app.include_router(create_individual_alert_history_router())
 
 
 @app.get("/")
