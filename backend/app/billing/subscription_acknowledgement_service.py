@@ -1,4 +1,5 @@
 """Internal orchestration; requires a real, durable entitlement provider before use."""
+import os
 from hashlib import sha256
 
 from app.billing.google_play_subscription_acknowledger import SubscriptionAcknowledgementError
@@ -25,9 +26,17 @@ class SubscriptionAcknowledgementService:
         verified = self._verifier.verify(token)
         if (verified.obfuscated_account_id != sha256(uid.encode('utf-8')).hexdigest()
                 or verified.product_id != self._product or not verified.entitled_now
-                or verified.linked_purchase_token
                 or verified.acknowledgement_state not in (PENDING, ACKNOWLEDGED)):
             raise SubscriptionAcknowledgementError('Purchase not eligible.')
+        previous = verified.linked_purchase_token
+        if previous is not None:
+            if (os.getenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', '').strip().lower() != 'true'
+                    or not isinstance(previous, str) or not previous.strip()
+                    or previous.strip() == token
+                    or self._store.has_verified_replacement(
+                        purchase_token=token, previous_purchase_token=previous,
+                        firebase_auth_uid=uid, product_id=self._product) is not True):
+                raise SubscriptionAcknowledgementError('Purchase replacement not eligible.')
         return verified
 
     def _save(self, token, uid, verified):

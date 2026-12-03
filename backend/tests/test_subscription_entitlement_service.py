@@ -85,3 +85,36 @@ def test_failure_closed(setup, index, method):
 def test_already_acknowledged(setup):
     setup[3].verify.return_value.acknowledgement_state = 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
     assert evaluate(setup).eligible
+
+
+@pytest.mark.parametrize('flag,relation,expected', [
+    ('false', True, False), ('true', True, True),
+    ('true', False, False), ('true', None, False),
+])
+def test_linked_entitlement_requires_exact_persisted_relation(setup, monkeypatch, flag, relation, expected):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', flag)
+    setup[3].verify.return_value.linked_purchase_token = 'old'
+    setup[2].has_verified_replacement.return_value = relation
+    assert evaluate(setup).eligible is expected
+    if flag == 'true':
+        setup[2].has_verified_replacement.assert_called_once_with(
+            purchase_token='token', previous_purchase_token='old',
+            firebase_auth_uid='uid', product_id=PRODUCT)
+    else:
+        setup[2].has_verified_replacement.assert_not_called()
+
+
+@pytest.mark.parametrize('previous', ['', ' ', 'token'])
+def test_invalid_predecessor_rejected(setup, monkeypatch, previous):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    setup[3].verify.return_value.linked_purchase_token = previous
+    assert not evaluate(setup).eligible
+    setup[2].has_verified_replacement.assert_not_called()
+
+
+def test_replacement_lookup_failure_closed(setup, monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    setup[3].verify.return_value.linked_purchase_token = 'old'
+    setup[2].has_verified_replacement.side_effect = RuntimeError('private')
+    result = evaluate(setup)
+    assert not result.eligible and result.reason == 'verification_unavailable'

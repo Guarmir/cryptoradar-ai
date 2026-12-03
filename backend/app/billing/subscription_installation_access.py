@@ -51,6 +51,7 @@ class InstallationGrantReader:
                       AND g.firebase_auth_uid = %s AND g.subscription_scope = %s
                       AND s.package_name = %s
                       AND s.product_id = 'cryptoradar_pro_monthly'
+                      AND s.superseded_by_token_hash IS NULL
                       AND g.valid_until > NOW() AND s.expires_at > NOW()
                       AND s.verified_at > NOW() - INTERVAL '15 minutes'
                       AND s.subscription_state IN ('SUBSCRIPTION_STATE_ACTIVE',

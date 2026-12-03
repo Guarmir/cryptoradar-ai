@@ -39,6 +39,7 @@ class SubscriptionStatusStore:
                     FROM cryptoradar_google_play_subscriptions
                     WHERE scope_key = %s AND firebase_auth_uid = %s
                       AND package_name = %s AND product_id = %s
+                      AND superseded_by_token_hash IS NULL
                       AND expires_at > NOW()
                       AND subscription_state IN (%s, %s, %s)
                     ORDER BY expires_at DESC, verified_at DESC

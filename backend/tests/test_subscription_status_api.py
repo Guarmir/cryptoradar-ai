@@ -78,7 +78,7 @@ def test_store_scopes_query_and_closes(has_row):
     result = store.load_candidate(' uid ')
     sql, params = cursor.execute.call_args.args
     assert params[:4] == ('scope', 'uid', 'pkg', 'cryptoradar_pro_monthly')
-    for clause in ('scope_key = %s', 'firebase_auth_uid = %s', 'package_name = %s', 'product_id = %s', 'expires_at > NOW()', 'subscription_state IN'):
+    for clause in ('scope_key = %s', 'firebase_auth_uid = %s', 'package_name = %s', 'product_id = %s', 'expires_at > NOW()', 'subscription_state IN', 'superseded_by_token_hash IS NULL'):
         assert clause in sql
     assert result == (SubscriptionSnapshot(*row) if has_row else None)
     cursor.close.assert_called_once()

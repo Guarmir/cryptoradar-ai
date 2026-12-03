@@ -103,7 +103,13 @@ def test_refresh_renews_bounded_grants():
 def test_negative_decision_revokes(changes):
     service, conn, cursor, _ = subject(verified=snapshot(**changes))
     assert service.refresh_one() == 'revoked'
-    assert 'LEAST(valid_until,NOW())' in queries(cursor)[1][0]
+    calls = queries(cursor)
+    if changes.get('obfuscated_account_id') == 'other':
+        assert 'LEAST(valid_until,NOW())' in calls[1][0]
+        assert not any('UPDATE cryptoradar_google_play_subscriptions' in sql for sql, _ in calls)
+    else:
+        assert 'UPDATE cryptoradar_google_play_subscriptions' in calls[1][0]
+        assert 'LEAST(valid_until,NOW())' in calls[2][0]
     conn.commit.assert_called_once()
 
 
@@ -146,3 +152,98 @@ def test_batch_stops_at_idle():
     service, *_ = subject()
     service.refresh_one = Mock(side_effect=['renewed', 'retry', 'revoked', 'idle'])
     assert service.run_batch() == {'renewed': 1, 'retry': 1, 'revoked': 1}
+
+
+@pytest.mark.parametrize('changes', [
+    {'state': 'SUBSCRIPTION_STATE_EXPIRED', 'expires_at': NOW},
+    {'state': 'SUBSCRIPTION_STATE_ON_HOLD'},
+    {'state': 'SUBSCRIPTION_STATE_PAUSED'},
+    {'expires_at': NOW - timedelta(seconds=1)},
+    {'acknowledgement_state': 'ACKNOWLEDGEMENT_STATE_PENDING'},
+])
+def test_negative_snapshot_updates_stored_status_and_revokes(changes):
+    verified = snapshot(**changes)
+    service, conn, cursor, _ = subject(verified=verified)
+    assert service.refresh_one() == 'revoked'
+    calls = queries(cursor)
+    sql, params = calls[1]
+    assert 'verified_at=NOW()' in sql
+    assert params == (verified.state, verified.acknowledgement_state,
+                      verified.expires_at, 'scope', 'pkg', DIGEST, UID, PRODUCT)
+    assert 'LEAST(valid_until,NOW())' in calls[2][0]
+    assert calls[3][1][0] == 300
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize('changes', [
+    {'linked_purchase_token': 'previous'},
+    {'product_id': 'wrong'},
+    {'obfuscated_account_id': 'wrong'},
+    {'expires_at': NOW.replace(tzinfo=None)},
+    {'acknowledgement_state': ''},
+    {'state': ''},
+])
+def test_untrusted_snapshot_does_not_overwrite_stored_status(changes):
+    service, conn, cursor, _ = subject(verified=snapshot(**changes))
+    assert service.refresh_one() == 'revoked'
+    calls = queries(cursor)
+    assert len(calls) == 3
+    assert not any('UPDATE cryptoradar_google_play_subscriptions' in sql for sql, _ in calls)
+    assert 'LEAST(valid_until,NOW())' in calls[1][0]
+    conn.commit.assert_called_once()
+
+
+def test_negative_snapshot_missing_subscription_still_revokes():
+    service, conn, cursor, _ = subject(
+        verified=snapshot(state='SUBSCRIPTION_STATE_EXPIRED'), missing_subscription=True)
+    assert service.refresh_one() == 'revoked'
+    assert 'LEAST(valid_until,NOW())' in queries(cursor)[2][0]
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize('relation_ok', [True, False])
+def test_linked_refresh_requires_persisted_relation(monkeypatch, relation_ok):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    service, conn, cursor, _ = subject(verified=snapshot(linked_purchase_token='previous-token'))
+    row = cursor.fetchone.side_effect.__next__()
+    cursor.fetchone.side_effect = [row, (relation_ok,), (DIGEST,)]
+    assert service.refresh_one() == ('renewed' if relation_ok else 'revoked')
+    calls = queries(cursor)
+    assert 'old.superseded_by_token_hash' in calls[1][0]
+    assert calls[1][1] == ('scope', sha256(b'previous-token').hexdigest(), DIGEST, UID, 'pkg', PRODUCT)
+    assert 'previous-token' not in repr(calls)
+    assert ('SET valid_until=LEAST(%s' if relation_ok else 'LEAST(valid_until,NOW())') in calls[3 if relation_ok else 2][0]
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize('previous', ['', ' ', TOKEN])
+def test_invalid_linked_refresh_never_renews(monkeypatch, previous):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    service, _, cursor, _ = subject(verified=snapshot(linked_purchase_token=previous))
+    assert service.refresh_one() == 'revoked'
+    assert 'LEAST(valid_until,NOW())' in queries(cursor)[1][0]
+
+
+def test_superseded_snapshot_cannot_extend_grant():
+    service, _, cursor, _ = subject(missing_subscription=True)
+    assert service.refresh_one() == 'revoked'
+    assert 'superseded_by_token_hash IS NULL' in queries(cursor)[1][0]
+    assert 'LEAST(valid_until,NOW())' in queries(cursor)[2][0]
+
+
+def test_linked_refresh_disabled(monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'false')
+    service, _, cursor, _ = subject(verified=snapshot(linked_purchase_token='previous'))
+    assert service.refresh_one() == 'revoked'
+    assert 'LEAST(valid_until,NOW())' in queries(cursor)[1][0]
+
+
+def test_linked_refresh_database_failure_rolls_back(monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    service, conn, cursor, _ = subject(verified=snapshot(linked_purchase_token='previous'))
+    cursor.execute.side_effect = [None, RuntimeError('database unavailable')]
+    with pytest.raises(RuntimeError):
+        service.refresh_one()
+    assert 'installation_grants' not in repr(queries(cursor))
+    conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()

@@ -3,6 +3,7 @@
 A compra deve incluir o identificador de conta ofuscado enviado pelo
 aplicativo ao iniciar a compra. Nao habilita PRO nem altera planos.
 """
+import os
 from hashlib import sha256
 
 from app.push.firebase_identity_verifier import FirebaseIdentityVerifier
@@ -59,12 +60,17 @@ class GooglePlaySubscriptionClaimService:
             )
         if not verified.entitled_now:
             raise PurchaseNotEntitledError("Assinatura nao esta ativa")
-        # Compras vinculadas a tokens anteriores exigem politica propria para
-        # upgrades, downgrade e recuperacao; nao assumir que sao transferiveis.
-        if verified.linked_purchase_token:
-            raise PurchaseIdentityMismatchError(
-                "Compra encadeada exige validacao adicional"
-            )
+        # Enable only after every consumer of replacement tokens is ready.
+        previous = verified.linked_purchase_token
+        replacement = {}
+        if previous is not None:
+            if (os.getenv("GOOGLE_PLAY_LINKED_PURCHASES_ENABLED", "").strip().lower() != "true"
+                    or not isinstance(previous, str) or not previous.strip()
+                    or previous.strip() == purchase_token.strip()):
+                raise PurchaseIdentityMismatchError("Compra encadeada indisponivel")
+            # The store locks the predecessor and checks owner/package/product
+            # in the same transaction as the replacement.
+            replacement["previous_purchase_token"] = previous.strip()
         self._subscription_store.save_verified(
             purchase_token=purchase_token,
             firebase_auth_uid=uid,
@@ -73,4 +79,5 @@ class GooglePlaySubscriptionClaimService:
             subscription_state=verified.state,
             acknowledgement_state=verified.acknowledgement_state,
             expires_at=verified.expires_at,
+            **replacement,
         )

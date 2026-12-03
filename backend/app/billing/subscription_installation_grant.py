@@ -52,6 +52,7 @@ class InstallationGrantStore:
                     WHERE o.scope_key = %s AND o.installation_id = %s AND o.firebase_auth_uid = %s
                       AND s.scope_key = %s AND s.purchase_token_hash = %s AND s.package_name = %s
                       AND s.product_id = 'cryptoradar_pro_monthly' AND s.expires_at > NOW()
+                      AND s.superseded_by_token_hash IS NULL
                       AND s.verified_at > NOW() - INTERVAL '1 minute'
                       AND s.subscription_state IN ('SUBSCRIPTION_STATE_ACTIVE',
                           'SUBSCRIPTION_STATE_IN_GRACE_PERIOD', 'SUBSCRIPTION_STATE_CANCELED')

@@ -100,3 +100,48 @@ def test_transport_rejects_http(status):
         credentials_provider=lambda: SimpleNamespace(valid=True, token='credential'),
         http_post=Mock(return_value=SimpleNamespace(status_code=status)))
     with pytest.raises(SubscriptionAcknowledgementError): a.acknowledge('token')
+
+
+@pytest.fixture(autouse=True)
+def linked_disabled_by_default(monkeypatch):
+    monkeypatch.delenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', raising=False)
+
+
+def test_linked_acknowledgement_requires_persisted_replacement(monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    s, _, verifier, store, ack, grant = setup()
+    verifier.verify.side_effect = [snapshot(linked_purchase_token='old'),
+                                   snapshot(ACKNOWLEDGED, linked_purchase_token='old')]
+    store.has_verified_replacement.return_value = True
+    run(s)
+    assert store.has_verified_replacement.call_count == 2
+    store.has_verified_replacement.assert_called_with(purchase_token='token',
+        previous_purchase_token='old', firebase_auth_uid='uid', product_id='cryptoradar_pro_monthly')
+    grant.assert_called_once()
+    ack.acknowledge.assert_called_once_with('token')
+    assert store.save_verified.call_args.kwargs['acknowledgement_state'] == ACKNOWLEDGED
+
+
+@pytest.mark.parametrize('previous,allowed', [('old', False), ('old', None), ('token', True), (' ', True)])
+def test_linked_acknowledgement_rejects_unverified_replacement(monkeypatch, previous, allowed):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    s, _, verifier, store, ack, grant = setup()
+    verifier.verify.side_effect = [snapshot(linked_purchase_token=previous)]
+    store.has_verified_replacement.return_value = allowed
+    with pytest.raises(SubscriptionAcknowledgementError):
+        run(s)
+    store.save_verified.assert_not_called()
+    grant.assert_not_called()
+    ack.acknowledge.assert_not_called()
+
+
+def test_linked_acknowledgement_rechecks_after_google_confirmation(monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', 'true')
+    s, _, verifier, store, ack, _ = setup()
+    verifier.verify.side_effect = [snapshot(linked_purchase_token='old'),
+                                   snapshot(ACKNOWLEDGED, linked_purchase_token='old')]
+    store.has_verified_replacement.side_effect = [True, False]
+    with pytest.raises(SubscriptionAcknowledgementError):
+        run(s)
+    assert store.save_verified.call_count == 1
+    ack.acknowledge.assert_called_once_with('token')

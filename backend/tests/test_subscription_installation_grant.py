@@ -100,6 +100,7 @@ def test_store_hashes_token_and_bounds_grant(row):
         package_name='package', connection_factory=lambda _: conn)
     assert store.register(uid='uid', installation_id='device', purchase_token='secret') is (row is not None)
     sql, params = cursor.execute.call_args.args
+    assert 's.superseded_by_token_hash IS NULL' in sql
     assert 'LEAST(s.expires_at' in sql and '15 minutes' in sql
     assert 'o.firebase_auth_uid = %s' in sql
     assert 'grants.firebase_auth_uid = EXCLUDED.firebase_auth_uid' in sql
@@ -110,3 +111,18 @@ def test_store_hashes_token_and_bounds_grant(row):
     else:
         conn.commit.assert_called_once()
     conn.close.assert_called_once()
+
+
+def test_replacement_rejected_rolls_back_retained_token(monkeypatch):
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv('GOOGLE_PLAY_REFRESH_ENABLED', 'true')
+    monkeypatch.setenv('GOOGLE_PLAY_REFRESH_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    conn = Mock()
+    cursor = conn.cursor.return_value
+    cursor.fetchone.side_effect = [('retained',), None]
+    store = InstallationGrantStore(database_url='db', push_scope='push', subscription_scope='billing',
+        package_name='package', connection_factory=lambda _: conn)
+    assert store.register(uid='uid', installation_id='device', purchase_token='secret') is False
+    assert 'superseded_by_token_hash IS NULL' in cursor.execute.call_args.args[0]
+    conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()

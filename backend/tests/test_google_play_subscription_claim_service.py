@@ -87,7 +87,8 @@ def test_rejects_inactive_subscription():
     store.save_verified.assert_not_called()
 
 
-def test_rejects_linked_purchase_until_explicit_policy():
+def test_rejects_linked_purchase_until_explicit_policy(monkeypatch):
+    monkeypatch.delenv("GOOGLE_PLAY_LINKED_PURCHASES_ENABLED", raising=False)
     service, _, _, store = make_service(make_verified(linked_purchase_token="old-token"))
     with pytest.raises(PurchaseIdentityMismatchError):
         service.claim(authorization="Bearer good", purchase_token=TOKEN)
@@ -134,3 +135,40 @@ def test_verifier_missing_external_ids_keeps_none():
         "lineItems": [{"productId": "cryptoradar_pro_monthly", "expiryTime": EXPIRY.isoformat()}],
     })
     assert result.obfuscated_account_id is None
+
+
+def test_linked_purchase_delegates_atomic_replacement(monkeypatch):
+    monkeypatch.setenv("GOOGLE_PLAY_LINKED_PURCHASES_ENABLED", "true")
+    service, _, _, store = make_service(make_verified(linked_purchase_token="old-token"))
+    service.claim(authorization="Bearer good", purchase_token=TOKEN)
+    assert store.save_verified.call_count == 1
+    args = store.save_verified.call_args.kwargs
+    assert args["previous_purchase_token"] == "old-token"
+    assert args["firebase_auth_uid"] == UID
+    assert args["purchase_token"] == TOKEN
+
+
+@pytest.mark.parametrize("previous", ["", "  ", TOKEN, " " + TOKEN + " "])
+def test_invalid_predecessor_rejected(monkeypatch, previous):
+    monkeypatch.setenv("GOOGLE_PLAY_LINKED_PURCHASES_ENABLED", "true")
+    service, _, _, store = make_service(make_verified(linked_purchase_token=previous))
+    with pytest.raises(PurchaseIdentityMismatchError):
+        service.claim(authorization="Bearer good", purchase_token=TOKEN)
+    store.save_verified.assert_not_called()
+
+
+def test_linked_purchase_wrong_account_rejected(monkeypatch):
+    monkeypatch.setenv("GOOGLE_PLAY_LINKED_PURCHASES_ENABLED", "true")
+    service, _, _, store = make_service(make_verified(linked_purchase_token="old", obfuscated_account_id="wrong"))
+    with pytest.raises(PurchaseIdentityMismatchError):
+        service.claim(authorization="Bearer good", purchase_token=TOKEN)
+    store.save_verified.assert_not_called()
+
+
+def test_linked_purchase_storage_conflict_propagates(monkeypatch):
+    from app.billing.postgresql_google_play_subscription_store import PurchaseTokenAlreadyClaimedError
+    monkeypatch.setenv("GOOGLE_PLAY_LINKED_PURCHASES_ENABLED", "true")
+    service, _, _, store = make_service(make_verified(linked_purchase_token="old"))
+    store.save_verified.side_effect = PurchaseTokenAlreadyClaimedError("conflict")
+    with pytest.raises(PurchaseTokenAlreadyClaimedError):
+        service.claim(authorization="Bearer good", purchase_token=TOKEN)

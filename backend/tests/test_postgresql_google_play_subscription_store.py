@@ -139,3 +139,91 @@ def test_credentials_not_in_error_on_claim():
     with pytest.raises(PurchaseTokenAlreadyClaimedError) as error:
         save(store(conn))
     assert "secret-purchase-token" not in str(error.value)
+
+
+OLD = "previous-private-token"
+NEW_HASH = sha256(b"secret-purchase-token").hexdigest()
+OLD_HASH = sha256(OLD.encode()).hexdigest()
+
+
+def previous_row(marker=None):
+    return ("uid-1", "app.cryptoradar", "cryptoradar_pro_monthly", marker)
+
+
+@pytest.mark.parametrize("marker", [None, NEW_HASH])
+def test_replacement_same_owner_and_idempotent(marker):
+    conn = FakeConnection([previous_row(marker), (1,)])
+    save(store(conn), previous_purchase_token=OLD)
+    calls = conn.cursor_instance.statements
+    assert "FOR UPDATE" in calls[0][0]
+    assert calls[0][1] == ("crypto", OLD_HASH)
+    assert "superseded_by_token_hash IS NULL" in calls[1][0]
+    assert calls[2][1] == (NEW_HASH, "crypto", OLD_HASH)
+    assert "LEAST(valid_until,NOW())" in calls[3][0]
+    assert calls[3][1] == ("crypto", OLD_HASH, "uid-1")
+    assert "DELETE FROM cryptoradar_subscription_refresh_tokens" in calls[4][0]
+    assert calls[4][1] == ("crypto", "app.cryptoradar", OLD_HASH, "uid-1")
+    assert OLD not in repr(calls) and "secret-purchase-token" not in repr(calls)
+    assert conn.commits == 1 and conn.rollbacks == 0
+
+
+@pytest.mark.parametrize("row", [None, ("other", "app.cryptoradar", "cryptoradar_pro_monthly", None),
+    ("uid-1", "other.app", "cryptoradar_pro_monthly", None),
+    ("uid-1", "app.cryptoradar", "other", None), previous_row("f"*64)])
+def test_replacement_invalid_predecessor(row):
+    conn = FakeConnection([row])
+    with pytest.raises(PurchaseTokenAlreadyClaimedError):
+        save(store(conn), previous_purchase_token=OLD)
+    assert len(conn.cursor_instance.statements) == 1
+    assert conn.commits == 0 and conn.rollbacks == 1
+
+
+def test_replacement_conflicting_new_token_rolls_back():
+    conn = FakeConnection([previous_row(), None])
+    with pytest.raises(PurchaseTokenAlreadyClaimedError):
+        save(store(conn), previous_purchase_token=OLD)
+    assert len(conn.cursor_instance.statements) == 2
+    assert conn.commits == 0 and conn.rollbacks == 1
+
+
+def test_self_replacement_rejected_before_database():
+    conn = FakeConnection([])
+    with pytest.raises(ValueError):
+        save(store(conn), previous_purchase_token="secret-purchase-token")
+    assert not conn.closed and not conn.cursor_instance.statements
+
+
+def test_superseded_token_guard_on_regular_save_and_read():
+    conn = FakeConnection([None])
+    with pytest.raises(PurchaseTokenAlreadyClaimedError):
+        save(store(conn))
+    assert "superseded_by_token_hash IS NULL" in conn.cursor_instance.statements[0][0]
+    conn = FakeConnection([None])
+    assert store(conn).load_by_token(OLD) is None
+    assert "superseded_by_token_hash IS NULL" in conn.cursor_instance.statements[0][0]
+
+
+@pytest.mark.parametrize('row,expected', [((True,), True), ((False,), False), (None, False)])
+def test_exact_replacement_lookup(row, expected):
+    conn = FakeConnection([row])
+    assert store(conn).has_verified_replacement(
+        purchase_token='new-secret', previous_purchase_token='old-secret',
+        firebase_auth_uid='uid-1', product_id='cryptoradar_pro_monthly') is expected
+    sql, params = conn.cursor_instance.statements[0]
+    assert params == ('crypto', sha256(b'old-secret').hexdigest(),
+                      sha256(b'new-secret').hexdigest(), 'uid-1', 'cryptoradar_pro_monthly')
+    assert 'new.purchase_token_hash = old.superseded_by_token_hash' in sql
+    assert 'new.superseded_by_token_hash IS NULL' in sql
+    assert 'new.firebase_auth_uid = old.firebase_auth_uid' in sql
+    assert 'new.package_name = old.package_name' in sql
+    assert 'new.product_id = old.product_id' in sql
+    assert 'secret' not in repr(params)
+    assert conn.closed
+
+
+def test_self_replacement_lookup_rejected_before_connect():
+    conn = FakeConnection([])
+    assert not store(conn).has_verified_replacement(
+        purchase_token='same', previous_purchase_token='same',
+        firebase_auth_uid='uid-1', product_id='cryptoradar_pro_monthly')
+    assert not conn.cursor_instance.statements

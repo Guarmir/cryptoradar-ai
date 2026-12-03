@@ -30,12 +30,12 @@ def retain_token(cursor, *, scope, package, uid, token, cipher):
         raise ValueError('Refresh ownership mismatch.')
 
 
-def eligible_snapshot(verified, uid, now):
+def eligible_snapshot(verified, uid, now, *, linked_verified=False):
     account = verified.obfuscated_account_id
     if not isinstance(account, str) or not account.isascii():
         return False
     return (compare_digest(account, sha256(uid.encode('utf-8')).hexdigest())
-            and verified.product_id == PRODUCT and not verified.linked_purchase_token
+            and verified.product_id == PRODUCT and (verified.linked_purchase_token is None or linked_verified is True)
             and verified.entitled_now is True and verified.state in STATES
             and verified.acknowledgement_state == ACK
             and isinstance(verified.expires_at, datetime)
@@ -82,20 +82,59 @@ class SubscriptionLifecycle:
                     if not compare_digest(sha256(token.encode('utf-8')).hexdigest(), digest):
                         raise ValueError('Token mismatch.')
                     verified = self.verifier.verify(token)
-                    eligible = eligible_snapshot(verified, uid, self.now())
                 except Exception:
                     self._schedule(cursor, digest, 60)
                     connection.commit()
                     return 'retry'
-                # Never update a purchase belonging to a different UID or package.
-                if eligible:
+                previous = verified.linked_purchase_token
+                linked_verified = False
+                if (previous is not None
+                        and os.getenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', '').strip().lower() == 'true'
+                        and isinstance(previous, str) and previous.strip()
+                        and previous.strip() != token):
+                    previous_hash = sha256(previous.strip().encode('utf-8')).hexdigest()
+                    cursor.execute('''SELECT EXISTS (
+                        SELECT 1 FROM cryptoradar_google_play_subscriptions old
+                        JOIN cryptoradar_google_play_subscriptions new
+                          ON new.scope_key=old.scope_key
+                          AND new.purchase_token_hash=old.superseded_by_token_hash
+                          AND new.firebase_auth_uid=old.firebase_auth_uid
+                          AND new.package_name=old.package_name
+                          AND new.product_id=old.product_id
+                        WHERE old.scope_key=%s AND old.purchase_token_hash=%s
+                          AND new.purchase_token_hash=%s AND new.firebase_auth_uid=%s
+                          AND new.package_name=%s AND new.product_id=%s
+                          AND new.superseded_by_token_hash IS NULL)''',
+                        (self.scope, previous_hash, digest, uid, self.package, PRODUCT))
+                    relation = cursor.fetchone()
+                    linked_verified = bool(relation and relation[0] is True)
+                eligible = eligible_snapshot(verified, uid, self.now(), linked_verified=linked_verified)
+                # Persist trustworthy negative snapshots too. A mismatched account,
+                # product or linked token is not evidence about this stored purchase.
+                # Never refresh the snapshot from incomplete or malformed metadata.
+                account = verified.obfuscated_account_id
+                trusted_snapshot = (
+                    isinstance(account, str) and account.isascii()
+                    and compare_digest(account, sha256(uid.encode('utf-8')).hexdigest())
+                    and verified.product_id == PRODUCT
+                    and (previous is None or linked_verified)
+                    and isinstance(verified.state, str) and bool(verified.state.strip())
+                    and verified.acknowledgement_state in (ACK, 'ACKNOWLEDGEMENT_STATE_PENDING')
+                    and isinstance(verified.expires_at, datetime)
+                    and verified.expires_at.utcoffset() is not None
+                )
+                if trusted_snapshot:
                     cursor.execute('''UPDATE cryptoradar_google_play_subscriptions
                         SET subscription_state=%s, acknowledgement_state=%s, expires_at=%s, verified_at=NOW()
                         WHERE scope_key=%s AND package_name=%s AND purchase_token_hash=%s
-                          AND firebase_auth_uid=%s AND product_id=%s RETURNING purchase_token_hash''',
+                          AND firebase_auth_uid=%s AND product_id=%s
+                          AND superseded_by_token_hash IS NULL RETURNING purchase_token_hash''',
                         (verified.state, verified.acknowledgement_state, verified.expires_at,
                          self.scope, self.package, digest, uid, PRODUCT))
-                    eligible = cursor.fetchone() is not None
+                    stored = cursor.fetchone() is not None
+                    eligible = eligible and stored
+                else:
+                    eligible = False
                 if eligible:
                     cursor.execute('''UPDATE cryptoradar_subscription_installation_grants g
                         SET valid_until=LEAST(%s, NOW()+INTERVAL '15 minutes')

@@ -120,3 +120,39 @@ def test_invalid_runtime_config(interval, limit):
         with pytest.raises(ValueError):
             await run_refresh_loop(asyncio.Event(), interval=interval, batch_limit=limit)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('raw_interval,raw_limit,expected', [
+    (None, None, (10, 5)), ('5', '10', (5, 10)),
+    ('0', '100', (10, 5)), ('bad', '-1', (10, 5)),
+    ('30', '20', (30, 20)),
+])
+def test_refresh_runtime_config(monkeypatch, raw_interval, raw_limit, expected):
+    from app.billing.subscription_lifecycle_runtime import refresh_runtime_config
+    for name, value in [('GOOGLE_PLAY_REFRESH_INTERVAL_SECONDS', raw_interval),
+                        ('GOOGLE_PLAY_REFRESH_BATCH_LIMIT', raw_limit)]:
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    assert refresh_runtime_config() == expected
+
+
+def test_lifespan_passes_configured_batch(monkeypatch):
+    monkeypatch.setenv('GOOGLE_PLAY_REFRESH_BATCH_LIMIT', '7')
+    monkeypatch.setenv('GOOGLE_PLAY_REFRESH_INTERVAL_SECONDS', '5')
+    async def scenario():
+        entered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+        @asynccontextmanager
+        async def base(app):
+            yield
+        class Lifecycle:
+            def run_batch(self, limit):
+                calls.append(limit)
+                loop.call_soon_threadsafe(entered.set)
+        async with subscription_refresh_lifespan(None, base_lifespan=base,
+                enabled=True, factory=Lifecycle):
+            await asyncio.wait_for(entered.wait(), 2)
+        assert calls == [7]
+    asyncio.run(scenario())

@@ -1,4 +1,5 @@
 """Live account entitlement decision; does not grant installation permissions."""
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -47,7 +48,6 @@ class SubscriptionEntitlementService:
             if (not isinstance(account, str) or not account.isascii()
                     or not compare_digest(account, expected)
                     or live.product_id != self.PRODUCT
-                    or live.linked_purchase_token
                     or live.entitled_now is not True
                     or live.state not in self.STATES
                     or live.acknowledgement_state not in self.ACK_STATES
@@ -56,6 +56,15 @@ class SubscriptionEntitlementService:
                     or now.utcoffset() is None
                     or live.expires_at <= now):
                 return SubscriptionEntitlementDecision(False, 'not_eligible')
+            previous = live.linked_purchase_token
+            if previous is not None:
+                if (os.getenv('GOOGLE_PLAY_LINKED_PURCHASES_ENABLED', '').strip().lower() != 'true'
+                        or not isinstance(previous, str) or not previous.strip()
+                        or previous.strip() == token
+                        or self._store.has_verified_replacement(
+                            purchase_token=token, previous_purchase_token=previous,
+                            firebase_auth_uid=uid, product_id=self.PRODUCT) is not True):
+                    return SubscriptionEntitlementDecision(False, 'not_eligible')
             return SubscriptionEntitlementDecision(True, 'live_verified')
         except Exception:
             # No secrets or upstream error details returned; fail closed.
