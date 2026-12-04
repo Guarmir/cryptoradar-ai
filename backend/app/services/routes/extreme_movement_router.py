@@ -1,3 +1,7 @@
+from datetime import datetime, timedelta, timezone
+from math import isfinite
+
+from app.services import market_data_service
 
 from fastapi import APIRouter, HTTPException
 
@@ -10,6 +14,29 @@ from app.early_movement.extreme_movement.extreme_movement_persistence_factory im
 from app.early_movement.extreme_movement.postgresql_extreme_movement_active_store import (
     PostgreSQLExtremeMovementActiveStore,
 )
+
+
+def _cached_quote(coin_id, now):
+    """Read only; never trigger a provider request or renew a cache timestamp."""
+    unavailable = {"market_price": None, "market_price_at": None}
+    try:
+        market = market_data_service.get_cached(
+            market_data_service.market_cache, coin_id,
+            market_data_service.MARKET_TTL,
+        )
+        if not isinstance(market, dict) or market.get("id") != coin_id:
+            return unavailable
+        price = market.get("current_price")
+        timestamp = market.get("last_updated")
+        if (type(price) not in (int, float) or not isfinite(price)
+                or price <= 0 or not isinstance(timestamp, str)):
+            return unavailable
+        at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if at.utcoffset() is None or not timedelta(0) <= now - at < timedelta(minutes=5):
+            return unavailable
+        return {"market_price": price, "market_price_at": at.isoformat()}
+    except Exception:
+        return unavailable
 
 
 def create_extreme_movement_router() -> APIRouter:
@@ -35,6 +62,7 @@ def create_extreme_movement_router() -> APIRouter:
 
             records = store.load_active()
             observations = []
+            now = datetime.now(timezone.utc)
 
             for record in records:
                 entry = record.entry
@@ -44,6 +72,7 @@ def create_extreme_movement_router() -> APIRouter:
                 observations.append(
                     {
                         "coin_id": entry.coin_id,
+                        **_cached_quote(entry.coin_id, now),
                         "symbol": entry.symbol,
                         "name": entry.name,
                         "state": assessment.state,
