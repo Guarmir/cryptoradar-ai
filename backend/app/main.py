@@ -69,6 +69,8 @@ app.include_router(
     create_push_router()
 )
 
+app.include_router(create_installation_router())
+
 app.include_router(
     create_early_movement_scanner_router()
 )
