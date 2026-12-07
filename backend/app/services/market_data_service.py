@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from contextlib import ExitStack
 
 import requests
 from fastapi import HTTPException
@@ -83,6 +84,13 @@ market_cache = {}
 _market_locks_guard = threading.Lock()
 _market_locks: dict[str, threading.Lock] = {}
 _coin_list_lock = threading.Lock()
+
+# Bounded lock pool: identical chart keys always use the same lock.
+_chart_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _get_chart_lock(coin_id: str, days: int):
+    return _chart_locks[hash((coin_id, days)) % len(_chart_locks)]
 
 
 def _get_market_lock(coin_id: str) -> threading.Lock:
@@ -271,6 +279,16 @@ def get_market_data_batch(
     if not normalized_ids:
         return {}
 
+    # Shared with single-asset requests and SharedCacheMonitoringProvider.
+    # A consistent order prevents deadlocks between overlapping batches.
+    with ExitStack() as locks:
+        for coin_id in sorted(normalized_ids):
+            locks.enter_context(_get_market_lock(coin_id))
+        return _get_market_data_batch_locked(normalized_ids)
+
+
+def _get_market_data_batch_locked(normalized_ids: list[str]) -> dict[str, dict]:
+    # Recheck the cache after obtaining the locks, not before waiting.
     markets: dict[str, dict] = {}
     stale_markets: dict[str, dict] = {}
     missing_ids: list[str] = []
@@ -453,7 +471,16 @@ def get_chart_data(
     coin_id: str,
     days: int,
 ):
+    cached = chart_data_cache.get(coin_id, days)
+    if cached:
+        return cached
 
+    with _get_chart_lock(coin_id, days):
+        # The original acquisition path checks the cache again under the lock.
+        return _get_chart_data_locked(coin_id, days)
+
+
+def _get_chart_data_locked(coin_id: str, days: int):
     stale_chart = (
         chart_data_cache.get_stale(
             coin_id,
