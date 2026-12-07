@@ -14,3 +14,6 @@ Uso interno. Não é endpoint HTTP. A ferramenta não verifica por si só a titu
 
 ## Limitações
 O CLI não cancela assinaturas, não pausa Render, não cria backups, não verifica identidade nem remove dados fora das tabelas mapeadas. A validação do CLI é simulada; os serviços centrais já foram testados separadamente. Para teste real do CLI usar banco isolado com migrações no esquema public e identidade descartável verificada. Não usar dados pessoais reais. Nunca reutilizar a URL de produção em testes. A política de retenção e o acesso administrativo de menor privilégio ainda precisam de aprovação operacional.
+
+## Política de retenção e registro operacional
+Consultar `docs/data_retention_policy.md` para os critérios propostos. A aprovação pelo responsável, a confirmação dos prazos reais dos fornecedores e os controles exigidos acima continuam obrigatórios antes de executar exclusões em produção. Registrar cada pedido, verificação de titularidade, decisão de retenção e resultado em canal restrito. Não registrar credenciais. Revisar vencimentos mensalmente, sem executar purge sem os controles previstos.
