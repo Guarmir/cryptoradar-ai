@@ -181,6 +181,7 @@ def create_runtime():
     from app.monitoring.individual_monitoring_api import create_individual_monitoring_service
     from app.access.access_api_config import AccessApiConfig
     from app.monitoring.coingecko_monitoring_market_data_provider import CoinGeckoMonitoringMarketDataProvider
+    from app.monitoring.shared_cache_monitoring_provider import SharedCacheMonitoringProvider
     service = create_individual_monitoring_service()
     scope = AccessApiConfig.from_environment().scope_key
     delivery = None
@@ -191,7 +192,8 @@ def create_runtime():
             access=service.access, scope_key=scope), sender=FirebaseAdminPushSender(),
             history_enabled=os.getenv("CRYPTORADAR_INDIVIDUAL_ALERT_HISTORY_ENABLED", "").strip().lower() == "true")
     return IndividualMonitoringRuntime(reader=ActiveWatchlistReader(access=service.access,
-        scope_key=scope), provider=CoinGeckoMonitoringMarketDataProvider(), alert_delivery=delivery)
+        scope_key=scope), provider=SharedCacheMonitoringProvider(CoinGeckoMonitoringMarketDataProvider()),
+        alert_delivery=delivery)
 
 
 async def run_loop(stop, *, factory, interval):
