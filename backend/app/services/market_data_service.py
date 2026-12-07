@@ -4,6 +4,7 @@ import time
 from contextlib import ExitStack
 
 import requests
+from app.services.coingecko_controlled_request import coingecko_request_kwargs
 from fastapi import HTTPException
 from app.services.chart_request_cooldown import (
     ChartRequestCooldown,
@@ -110,11 +111,15 @@ chart_request_cooldown = (
     ChartRequestCooldown()
 )
 
+def _configured_market_get(url, **kwargs):
+    return requests.get(url, **coingecko_request_kwargs(url, **kwargs))
+
+
 chart_client = CoinGeckoChartClient(
     api_base_url=COINGECKO_API,
     request_get=lambda *args, **kwargs: (
         coingecko_request_coordinator.execute(
-            lambda: requests.get(
+            lambda: _configured_market_get(
                 *args,
                 **kwargs,
             )
@@ -178,7 +183,7 @@ def get_coin_list():
 
         try:
             response = coingecko_request_coordinator.execute(
-                lambda: requests.get(url, timeout=20)
+                lambda: _configured_market_get(url, timeout=20)
             )
 
             if response.status_code != 200:
@@ -338,7 +343,7 @@ def _get_market_data_batch_locked(normalized_ids: list[str]) -> dict[str, dict]:
 
     try:
         response = coingecko_request_coordinator.execute(
-            lambda: requests.get(
+            lambda: _configured_market_get(
                 url,
                 params=params,
                 timeout=20,
@@ -421,7 +426,7 @@ def get_market_data(
 
         try:
             response = coingecko_request_coordinator.execute(
-                lambda: requests.get(
+                lambda: _configured_market_get(
                     url,
                     params=params,
                     timeout=20,
