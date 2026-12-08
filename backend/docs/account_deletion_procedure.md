@@ -17,3 +17,7 @@ O CLI não cancela assinaturas, não pausa Render, não cria backups, não verif
 
 ## Política de retenção e registro operacional
 Consultar `docs/data_retention_policy.md` para os critérios propostos. A aprovação pelo responsável, a confirmação dos prazos reais dos fornecedores e os controles exigidos acima continuam obrigatórios antes de executar exclusões em produção. Registrar cada pedido, verificação de titularidade, decisão de retenção e resultado em canal restrito. Não registrar credenciais. Revisar vencimentos mensalmente, sem executar purge sem os controles previstos.
+
+## Complemento operacional — 08/12/2026
+
+Os prazos observados dos fornecedores e os controles propostos estão em `docs/data_retention_policy.md`. O snapshot Neon de 24/10/2026 não expira e a janela de recuperação é de 6 horas; não tratar como backup recente verificado. Avaliar também a segunda branch. Não restaurar produção para ensaio. Maintenance Mode do Render não garante parada dos escritores/workers. Confirmar mecanismos de remoção dos identificadores Firebase Installations separadamente da identidade Auth. Antes de liberar operação real, registrar aprovação do responsável, método de titularidade, acesso de menor privilégio, recuperação isolada, parada efetiva e ensaio integrado.
