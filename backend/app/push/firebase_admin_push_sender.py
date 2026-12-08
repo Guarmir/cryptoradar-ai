@@ -185,6 +185,7 @@ class FirebaseAdminPushSender(
         ):
             return self._messaging_module
 
+        from firebase_admin import messaging
 
         return messaging
 
