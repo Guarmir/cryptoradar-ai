@@ -1,4 +1,5 @@
 """Opt-in authenticated enrollment. Does not grant PRO or migrate legacy state."""
+import logging
 import os
 from datetime import timedelta
 from hashlib import sha256
@@ -16,6 +17,9 @@ from app.push.firebase_identity_verifier import FirebaseIdentityVerifier
 from app.push.postgresql_authenticated_installation_store import PostgreSQLAuthenticatedInstallationStore
 from app.push.postgresql_fcm_challenge_store import PostgreSQLFcmChallengeStore
 from app.push.push_registration_config import PushRegistrationConfig
+
+
+_rotation_logger = logging.getLogger(__name__)
 
 
 class DestinationRequest(BaseModel):
@@ -178,6 +182,8 @@ class _PrivateValidationRoute(APIRoute):
             try:
                 return await handler(request)
             except RequestValidationError:
+                if request.url.path == '/push/installations/rotate':
+                    _rotation_logger.warning('installation_rotation_rejected reason=request_schema')
                 # FastAPI normally echoes invalid input, which may contain proof/token.
                 return JSONResponse(status_code=422, content={'detail': 'Dados invalidos.'})
         return safe_handler
@@ -194,7 +200,17 @@ def create_installation_router(flow_factory=None):
             raise
         except ChallengeRejected:
             raise HTTPException(status_code=409, detail='Verificacao indisponivel ou invalida.') from None
-        except ValueError:
+        except ValueError as exc:
+            if action == 'rotate':
+                reason = {
+                    'firebase_installation_id invalido': 'fid_invalid_or_missing',
+                    'installation_id invalido': 'installation_id_invalid',
+                    'uid invalido': 'uid_invalid',
+                    'fcm_token invalido': 'fcm_token_invalid',
+                    'Vinculacao indisponivel.': 'rotation_unavailable',
+                    'Destino ja vinculado.': 'destination_conflict',
+                }.get(str(exc), 'other_validation')
+                _rotation_logger.warning('installation_rotation_rejected reason=%s', reason)
             raise HTTPException(status_code=422, detail='Dados invalidos.') from None
         except Exception:
             raise HTTPException(status_code=503, detail='Vinculacao temporariamente indisponivel.') from None

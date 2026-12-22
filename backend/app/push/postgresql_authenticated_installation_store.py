@@ -2,6 +2,12 @@
 
 This store is intentionally not connected to public routes yet.
 """
+import logging
+
+
+_rotation_logger = logging.getLogger(__name__)
+
+
 class PostgreSQLAuthenticatedInstallationStore:
     def __init__(self, *, database_url: str, scope_key: str, connection_factory=None):
         self._database_url = database_url.strip()
@@ -110,6 +116,17 @@ class PostgreSQLAuthenticatedInstallationStore:
                 row = cursor.fetchone()
                 if (row is None or row[0] != firebase_auth_uid or row[2] is not True
                         or not firebase_installation_id or row[1] != firebase_installation_id):
+                    if row is None:
+                        reason = 'owner_record_missing'
+                    elif row[0] != firebase_auth_uid:
+                        reason = 'owner_mismatch'
+                    elif row[2] is not True:
+                        reason = 'device_disabled'
+                    elif not firebase_installation_id:
+                        reason = 'fid_missing'
+                    else:
+                        reason = 'fid_mismatch'
+                    _rotation_logger.warning('installation_rotation_store_rejected reason=%s', reason)
                     raise ValueError('Vinculacao indisponivel.')
                 cursor.execute('''SELECT d.installation_id FROM cryptoradar_push_devices d
                     JOIN cryptoradar_push_installation_owners o
@@ -117,12 +134,14 @@ class PostgreSQLAuthenticatedInstallationStore:
                     WHERE d.scope_key=%s AND d.fcm_token=%s AND d.installation_id<>%s''',
                     (self._scope_key, fcm_token, installation_id))
                 if cursor.fetchone() is not None:
+                    _rotation_logger.warning('installation_rotation_store_rejected reason=destination_conflict')
                     raise ValueError('Destino ja vinculado.')
                 cursor.execute('''UPDATE cryptoradar_push_devices
                     SET fcm_token=%s, updated_at=NOW()
                     WHERE scope_key=%s AND installation_id=%s RETURNING installation_id''',
                     (fcm_token, self._scope_key, installation_id))
                 if cursor.fetchone() != (installation_id,):
+                    _rotation_logger.warning('installation_rotation_store_rejected reason=update_not_confirmed')
                     raise ValueError('Vinculacao indisponivel.')
                 connection.commit()
                 return installation_id
