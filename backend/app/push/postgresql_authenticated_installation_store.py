@@ -8,6 +8,10 @@ import logging
 _rotation_logger = logging.getLogger(__name__)
 
 
+class InstallationOwnerUnavailable(ValueError):
+    """No installation owned by the authenticated account at the requested ID."""
+
+
 class PostgreSQLAuthenticatedInstallationStore:
     def __init__(self, *, database_url: str, scope_key: str, connection_factory=None):
         self._database_url = database_url.strip()
@@ -127,6 +131,9 @@ class PostgreSQLAuthenticatedInstallationStore:
                     else:
                         reason = 'fid_mismatch'
                     _rotation_logger.warning('installation_rotation_store_rejected reason=%s', reason)
+                    # Do not distinguish an absent ID from someone else's ID in the API.
+                    if row is None or row[0] != firebase_auth_uid:
+                        raise InstallationOwnerUnavailable('Vinculacao indisponivel.')
                     raise ValueError('Vinculacao indisponivel.')
                 cursor.execute('''SELECT d.installation_id FROM cryptoradar_push_devices d
                     JOIN cryptoradar_push_installation_owners o

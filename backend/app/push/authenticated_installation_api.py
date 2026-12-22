@@ -14,7 +14,10 @@ from pydantic import BaseModel, Field
 from app.push.authenticated_installation_enrollment import AuthenticatedInstallationEnrollment
 from app.push.fcm_possession_challenge import ChallengeRejected, FcmPossessionChallenge
 from app.push.firebase_identity_verifier import FirebaseIdentityVerifier
-from app.push.postgresql_authenticated_installation_store import PostgreSQLAuthenticatedInstallationStore
+from app.push.postgresql_authenticated_installation_store import (
+    InstallationOwnerUnavailable,
+    PostgreSQLAuthenticatedInstallationStore,
+)
 from app.push.postgresql_fcm_challenge_store import PostgreSQLFcmChallengeStore
 from app.push.push_registration_config import PushRegistrationConfig
 
@@ -200,6 +203,16 @@ def create_installation_router(flow_factory=None):
             raise
         except ChallengeRejected:
             raise HTTPException(status_code=409, detail='Verificacao indisponivel ou invalida.') from None
+        except InstallationOwnerUnavailable:
+            # Same status and body for old clients. Only this rejection allows a
+            # separate fresh enrollment, with a new possession challenge.
+            if action == 'rotate':
+                _rotation_logger.warning('installation_rotation_rejected reason=rotation_unavailable')
+                raise HTTPException(
+                    status_code=422, detail='Dados invalidos.',
+                    headers={'X-CryptoRadar-Recovery': 'fresh-enrollment'},
+                ) from None
+            raise HTTPException(status_code=422, detail='Dados invalidos.') from None
         except ValueError as exc:
             if action == 'rotate':
                 reason = {
