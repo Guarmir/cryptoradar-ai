@@ -1,4 +1,5 @@
 """Opt-in account-directed alerts; no broadcast or private lock-screen payload."""
+from collections import Counter
 from datetime import datetime, timezone
 import logging
 
@@ -9,6 +10,31 @@ from app.push.push_device import PushDevice
 from app.push.push_delivery_models import PushNotificationMessage
 
 logger = logging.getLogger(__name__)
+
+
+def _eligible_devices(devices):
+    """Keep one enabled, usable destination per token, in original order."""
+    eligible = []
+    seen = set()
+    for device in devices:
+        if not device.can_receive_push or not device.fcm_token or device.fcm_token in seen:
+            continue
+        seen.add(device.fcm_token)
+        eligible.append(device)
+    return tuple(eligible)
+
+
+def _failure_reason(result):
+    """Classify only known result codes; never log SDK text or destination data."""
+    if getattr(result, 'invalid_token', False) is True:
+        return 'invalid_destination'
+    code = getattr(result, 'error_code', None)
+    if isinstance(code, str) and code in (
+        'firebase_initialize_error', 'firebase_send_error', 'missing_destination',
+        'invalid_destination',
+    ):
+        return code
+    return 'push_not_accepted'
 
 
 class PostgreSQLIndividualAlertStore:
@@ -131,7 +157,7 @@ class PostgreSQLIndividualAlertStore:
         with self._connect() as conn, conn.cursor() as cur:
             if self.factory is None:
                 cur.execute("SET LOCAL statement_timeout = '10s'")
-            devices = self._recipients(cur, asset)
+            devices = _eligible_devices(self._recipients(cur, asset))
             if not devices or not self._reserve(cur, asset, settings, decision):
                 return ()
             append_alert_event(cur, scope_key=self.scope, uid=asset.uid, event=event)
@@ -173,7 +199,7 @@ class IndividualAlertDelivery:
             if not devices:
                 return 0
         else:
-            devices = self.store.recipients(asset)
+            devices = _eligible_devices(self.store.recipients(asset))
             if not devices or not self.store.reserve(asset, settings, decision):
                 return 0
         # Until account-switch/token recovery is validated, do not expose coin,
@@ -184,16 +210,23 @@ class IndividualAlertDelivery:
             data={'type': 'individual_monitoring', 'priority': decision.kind,
                   **({'event_id': str(event.event_id)} if event is not None else {})})
         delivered = 0
-        attempted = set()
-        for device in devices:
-            if not device.can_receive_push or device.fcm_token in attempted:
-                continue
-            attempted.add(device.fcm_token)
+        failures = Counter()
+        # Never retry a reserved destination in this cycle. An ambiguous
+        # transport failure could already have been accepted by Firebase.
+        for device in _eligible_devices(devices):
             try:
-                if self.sender.send(device=device, message=message).delivered:
+                result = self.sender.send(device=device, message=message)
+                if result.delivered:
                     delivered += 1
+                else:
+                    failures[_failure_reason(result)] += 1
             except Exception:
-                logger.warning('Individual alert send unavailable.')
+                failures['sender_exception'] += 1
+        for reason, count in sorted(failures.items()):
+            logger.warning(
+                'Individual alert send unavailable. reason=%s failed=%d accepted=%d',
+                reason, count, delivered,
+            )
         if event is not None:
             try:
                 self.store.record_push_outcome(asset, event, delivered)

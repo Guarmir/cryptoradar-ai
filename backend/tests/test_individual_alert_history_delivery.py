@@ -99,3 +99,38 @@ def test_no_recipients_no_write(db):
         assert store.reserve_event(ASSET,IndividualAlertSettings(),IndividualAlertDecision('emergency',-3,NOW),Mock()) == ()
         store._reserve.assert_not_called()
         append.assert_not_called()
+
+
+def test_invalid_recipients_do_not_reserve_or_write_history(db):
+    store, conn, cur = db
+    store._recipients.return_value = (PushDevice('off', 'token-off', enabled=False),)
+    with patch('app.monitoring.individual_alert_delivery.append_alert_event') as append:
+        assert store.reserve_event(ASSET, IndividualAlertSettings(),
+            IndividualAlertDecision('emergency', -3, NOW), Mock()) == ()
+    store._reserve.assert_not_called()
+    append.assert_not_called()
+
+
+def test_reservation_deduplicates_enabled_destinations(db):
+    store, conn, cur = db
+    store._recipients.return_value = (PushDevice('off', 'token-a', enabled=False),
+                                     DEVICE, PushDevice('alias', 'token-a'))
+    with patch('app.monitoring.individual_alert_delivery.append_alert_event') as append:
+        assert store.reserve_event(ASSET, IndividualAlertSettings(),
+            IndividualAlertDecision('emergency', -3, NOW), Mock()) == (DEVICE,)
+    store._reserve.assert_called_once()
+    append.assert_called_once()
+
+
+def test_history_records_only_accepted_pushes_and_logs_rejection(flow, caplog):
+    service, store, sender, state = flow
+    store.reserve_event.return_value = (DEVICE, PushDevice('alias', 'token-a'),
+                                         PushDevice('other', 'token-b'))
+    sender.send.side_effect = [SimpleNamespace(delivered=False, invalid_token=True),
+                               SimpleNamespace(delivered=True)]
+    assert service.deliver(ASSET, state, 'adverse_movement') == 1
+    assert sender.send.call_count == 2
+    event = store.reserve_event.call_args.args[3]
+    store.record_push_outcome.assert_called_once_with(ASSET, event, 1)
+    assert 'reason=invalid_destination failed=1 accepted=1' in caplog.text
+    assert 'token-a' not in caplog.text

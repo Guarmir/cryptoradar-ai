@@ -153,3 +153,67 @@ def test_runtime_dispatches_only_fresh_account_samples():
     assert delivery.deliver.call_count == 3
     assert runtime.run_once() == 0
     assert delivery.deliver.call_count == 3
+
+
+def test_disabled_destinations_do_not_consume_alert_interval(delivery):
+    service, store, sender = delivery
+    store.recipients.return_value = (PushDevice('off', 'token-off', enabled=False),)
+    assert service.deliver(ASSET, state(), 'adverse_movement') == 0
+    store.reserve.assert_not_called()
+    sender.send.assert_not_called()
+
+
+@pytest.mark.parametrize('result,reason', [
+    (SimpleNamespace(delivered=False, invalid_token=True, error_code='private token'),
+     'invalid_destination'),
+    (SimpleNamespace(delivered=False, error_code='firebase_initialize_error'),
+     'firebase_initialize_error'),
+    (SimpleNamespace(delivered=False, error_code='firebase_send_error'),
+     'firebase_send_error'),
+    (SimpleNamespace(delivered=False, error_code='private token'),
+     'push_not_accepted'),
+])
+def test_rejected_push_has_safe_diagnostic(delivery, caplog, result, reason):
+    service, store, sender = delivery
+    sender.send.return_value = result
+    assert service.deliver(ASSET, state(), 'adverse_movement') == 0
+    assert f'reason={reason} failed=1 accepted=0' in caplog.text
+    assert 'private token' not in caplog.text
+    assert 'token-a' not in caplog.text
+    store.reserve.assert_called_once()
+    sender.send.assert_called_once()
+
+
+def test_partial_failure_does_not_retry_alias_or_block_other_device(delivery, caplog):
+    service, store, sender = delivery
+    store.recipients.return_value = (DEVICE, PushDevice('alias', 'token-a'),
+                                      PushDevice('other', 'token-b'))
+    sender.send.side_effect = [RuntimeError('private exception token-a'),
+                               SimpleNamespace(delivered=True)]
+    assert service.deliver(ASSET, state(), 'adverse_movement') == 1
+    assert sender.send.call_count == 2
+    assert 'reason=sender_exception failed=1 accepted=1' in caplog.text
+    assert 'private exception' not in caplog.text
+    assert 'token-a' not in caplog.text
+    store.reserve.assert_called_once()
+
+
+def test_new_eligible_alert_after_temporary_failure(delivery):
+    service, store, sender = delivery
+    sender.send.side_effect = [SimpleNamespace(delivered=False, error_code='firebase_send_error'),
+                               SimpleNamespace(delivered=True)]
+    assert service.deliver(ASSET, state(), 'adverse_movement') == 0
+    # Simulate the persisted reservation rejecting the same observation.
+    store.reserve.return_value = False
+    assert service.deliver(ASSET, state(), 'adverse_movement') == 0
+    assert sender.send.call_count == 1
+    # A later valid observation can produce its own new reservation.
+    later = NOW + timedelta(minutes=5)
+    service.clock = lambda: later
+    store.load_settings.return_value = (IndividualAlertSettings(), NOW, NOW)
+    new_state = state()
+    new_state.current_observation.observed_at = later
+    new_state.previous_observation.observed_at = later - timedelta(seconds=60)
+    store.reserve.return_value = True
+    assert service.deliver(ASSET, new_state, 'adverse_movement') == 1
+    assert sender.send.call_count == 2
