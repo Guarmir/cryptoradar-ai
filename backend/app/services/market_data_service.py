@@ -4,7 +4,7 @@ import time
 from contextlib import ExitStack
 
 import requests
-from app.services.coingecko_controlled_request import coingecko_request_kwargs
+from app.services.coingecko_controlled_request import coingecko_configured_get
 from fastapi import HTTPException
 from app.services.chart_request_cooldown import (
     ChartRequestCooldown,
@@ -112,7 +112,7 @@ chart_request_cooldown = (
 )
 
 def _configured_market_get(url, **kwargs):
-    return requests.get(url, **coingecko_request_kwargs(url, **kwargs))
+    return coingecko_configured_get(url, request_get=requests.get, **kwargs)
 
 
 chart_client = CoinGeckoChartClient(
