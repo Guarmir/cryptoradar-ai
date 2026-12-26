@@ -8,14 +8,51 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from typing import Any
 
+from requests.exceptions import (
+    ConnectionError as RequestsConnectionError,
+    RequestException,
+    Timeout as RequestsTimeout,
+)
+
 from app.services.coingecko_request_budget import CoinGeckoBudgetExceeded
 
 
 _logger = logging.getLogger(__name__)
 
 
+_BLOCK_REASONS = frozenset({
+    "coingecko_blocked",
+    "paused",
+    "rate_limit",
+    "budget_exhausted",
+    "budget_storage_unavailable",
+})
+
+
 class CoinGeckoRequestBlocked(RuntimeError):
-    pass
+    def __init__(self, *args, reason: str = "coingecko_blocked") -> None:
+        super().__init__(*args)
+        self.reason = (reason if isinstance(reason, str) and reason in _BLOCK_REASONS
+                       else "coingecko_blocked")
+
+
+def coingecko_failure_reason(error: BaseException) -> str:
+    """Return only a fixed diagnostic code, never exception text or request data."""
+    seen = set()
+    # Follow explicit wrappers (e.g. MonitoringMarketDataError from blocked).
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, CoinGeckoRequestBlocked):
+            reason = getattr(error, "reason", None)
+            return reason if isinstance(reason, str) and reason in _BLOCK_REASONS else "coingecko_blocked"
+        if isinstance(error, (RequestsTimeout, TimeoutError)):
+            return "network_timeout"
+        if isinstance(error, (RequestsConnectionError, ConnectionError)):
+            return "network_connection"
+        if isinstance(error, RequestException):
+            return "request_error"
+        error = error.__cause__
+    return "market_data_unavailable"
 
 
 class CoinGeckoRequestCoordinator:
@@ -42,6 +79,7 @@ class CoinGeckoRequestCoordinator:
         self._lock = threading.Lock()
         self._next_request_at = 0.0
         self._blocked_until = 0.0
+        self._blocked_reason = "coingecko_blocked"
         self._budget_reserver = budget_reserver
         self._paused = paused
 
@@ -52,13 +90,14 @@ class CoinGeckoRequestCoordinator:
         # Serializa as chamadas HTTP entre threads.
         with self._lock:
             if self._paused:
-                raise CoinGeckoRequestBlocked("Consultas CoinGecko pausadas.")
+                raise CoinGeckoRequestBlocked("Consultas CoinGecko pausadas.", reason="paused")
 
             now = self._clock()
 
             if now < self._blocked_until:
                 raise CoinGeckoRequestBlocked(
-                    "CoinGecko temporariamente bloqueada."
+                    "CoinGecko temporariamente bloqueada.",
+                    reason=self._blocked_reason,
                 )
 
             wait = max(
@@ -73,7 +112,8 @@ class CoinGeckoRequestCoordinator:
 
             if now < self._blocked_until:
                 raise CoinGeckoRequestBlocked(
-                    "CoinGecko temporariamente bloqueada."
+                    "CoinGecko temporariamente bloqueada.",
+                    reason=self._blocked_reason,
                 )
 
             # Reserve persistently before sending HTTP. No HTTP on database
@@ -83,15 +123,19 @@ class CoinGeckoRequestCoordinator:
                     self._budget_reserver()
                 except CoinGeckoBudgetExceeded:
                     self._blocked_until = self._clock() + max(self._cooldown, 300.0)
+                    self._blocked_reason = "budget_exhausted"
                     _logger.warning("coingecko_budget_blocked reason=attempt_limit")
                     raise CoinGeckoRequestBlocked(
-                        "Orçamento de consultas CoinGecko atingido."
+                        "Orçamento de consultas CoinGecko atingido.",
+                        reason=self._blocked_reason,
                     ) from None
                 except Exception:
                     self._blocked_until = self._clock() + self._cooldown
+                    self._blocked_reason = "budget_storage_unavailable"
                     _logger.warning("coingecko_budget_blocked reason=storage_unavailable")
                     raise CoinGeckoRequestBlocked(
-                        "Controle de consultas CoinGecko indisponível."
+                        "Controle de consultas CoinGecko indisponível.",
+                        reason=self._blocked_reason,
                     ) from None
             now = self._clock()
 
@@ -108,8 +152,10 @@ class CoinGeckoRequestCoordinator:
                     self._blocked_until,
                     self._clock() + delay,
                 )
+                self._blocked_reason = "rate_limit"
                 raise CoinGeckoRequestBlocked(
-                    "Limite de requisições da CoinGecko atingido."
+                    "Limite de requisições da CoinGecko atingido.",
+                    reason=self._blocked_reason,
                 )
 
             return response

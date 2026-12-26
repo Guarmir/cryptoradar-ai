@@ -158,3 +158,146 @@ def test_worker_retries_and_stops():
         await asyncio.wait_for(run_loop(stop, factory=Runtime, interval=.01),2)
         assert calls == ['cycle','cycle']
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure, reason", [
+    ("paused", "paused"),
+    ("rate_limit", "rate_limit"),
+    ("budget", "budget_exhausted"),
+    ("storage", "budget_storage_unavailable"),
+])
+def test_coingecko_block_reason_survives_cooldown(failure, reason):
+    from app.services.coingecko_request_budget import CoinGeckoBudgetExceeded
+    from app.services.coingecko_request_coordinator import (
+        CoinGeckoRequestBlocked, CoinGeckoRequestCoordinator,
+        coingecko_failure_reason,
+    )
+
+    def reserve():
+        if failure == "budget":
+            raise CoinGeckoBudgetExceeded("private budget details")
+        if failure == "storage":
+            raise RuntimeError("private database details")
+
+    request = MagicMock(return_value=SimpleNamespace(status_code=429, headers={}))
+    coordinator = CoinGeckoRequestCoordinator(
+        min_interval_seconds=0, clock=lambda: 1.0,
+        paused=failure == "paused", budget_reserver=reserve,
+    )
+    for _ in range(2):
+        with pytest.raises(CoinGeckoRequestBlocked) as exc:
+            coordinator.execute(request)
+        assert coingecko_failure_reason(exc.value) == reason
+    assert request.call_count == (1 if failure == "rate_limit" else 0)
+
+
+def test_monitoring_failure_reason_uses_safe_codes_only():
+    from requests.exceptions import ConnectionError, Timeout
+    from app.monitoring.coingecko_monitoring_market_data_provider import MonitoringMarketDataError
+    from app.services.coingecko_request_coordinator import (
+        CoinGeckoRequestBlocked, coingecko_failure_reason,
+    )
+
+    wrapper = MonitoringMarketDataError("private purchase token")
+    wrapper.__cause__ = CoinGeckoRequestBlocked("private URL", reason="paused")
+    assert coingecko_failure_reason(wrapper) == "paused"
+    assert coingecko_failure_reason(Timeout("private URL")) == "network_timeout"
+    assert coingecko_failure_reason(ConnectionError("private URL")) == "network_connection"
+    assert coingecko_failure_reason(RuntimeError("private URL")) == "market_data_unavailable"
+    untrusted = CoinGeckoRequestBlocked("private URL", reason="secret-api-key")
+    assert coingecko_failure_reason(untrusted) == "coingecko_blocked"
+
+
+def test_outage_preserves_observations_and_only_fresh_recovery_delivers(caplog):
+    import logging
+    from app.monitoring.coingecko_monitoring_market_data_provider import MonitoringMarketDataError
+    from app.services.coingecko_request_coordinator import CoinGeckoRequestBlocked
+
+    caplog.set_level(logging.INFO)
+    reader, provider, _ = make()
+    delivery = MagicMock()
+    runtime = IndividualMonitoringRuntime(reader=reader, provider=provider, alert_delivery=delivery)
+    assert runtime.run_once() == 3
+    assert delivery.deliver.call_count == 3
+    delivery.reset_mock()
+    original_fetch = provider.fetch_market_data_batch
+
+    def blocked(targets):
+        try:
+            raise CoinGeckoRequestBlocked("secret-api-key", reason="paused")
+        except CoinGeckoRequestBlocked as error:
+            raise MonitoringMarketDataError("private user identifier") from error
+
+    provider.fetch_market_data_batch = blocked
+    assert runtime.run_once() == 0
+    assert not runtime.snapshot
+    assert not runtime.interpretations
+    assert len(runtime._states) == 2
+    delivery.deliver.assert_not_called()
+    assert "reason=paused targets=2" in caplog.text
+    assert "secret-api-key" not in caplog.text
+    assert "private user identifier" not in caplog.text
+
+    provider.fetch_market_data_batch = original_fetch
+    # Repeated provider timestamps cannot restore current observations or alert.
+    assert runtime.run_once() == 0
+    assert "market samples recovered" not in caplog.text
+    delivery.deliver.assert_not_called()
+
+    provider.stamp = '2026-11-27T08:01:00Z'
+    assert runtime.run_once() == 3
+    assert runtime.snapshot['a', 'coin-one'].observation_count == 2
+    assert delivery.deliver.call_count == 3
+    assert caplog.text.count("Individual monitoring market samples recovered. assets=2") == 1
+    assert runtime.run_once() == 0
+    assert delivery.deliver.call_count == 3
+    assert caplog.text.count("Individual monitoring market samples recovered. assets=2") == 1
+
+
+def test_partial_cache_logs_safe_cause_and_keeps_valid_results(monkeypatch, caplog):
+    from contextlib import nullcontext
+    from app.monitoring.monitoring_target import MonitoringTarget
+    from app.monitoring.coingecko_monitoring_market_data_provider import MonitoringMarketDataError
+    from app.monitoring.shared_cache_monitoring_provider import SharedCacheMonitoringProvider
+    from app.services import market_data_service as market
+    from app.services.coingecko_request_coordinator import CoinGeckoRequestBlocked
+
+    cached = {'id': 'coin-one', 'current_price': 10, 'last_updated': '2026-11-27T08:00:00Z'}
+    monkeypatch.setattr(market, '_get_market_lock', lambda _: nullcontext())
+    monkeypatch.setattr(market, 'get_cached', lambda cache, key, ttl:
+                        cached if key == 'coin-one' else None)
+    cache_write = MagicMock()
+    monkeypatch.setattr(market, 'set_cached', cache_write)
+
+    def blocked(targets):
+        assert [t.coin_id for t in targets] == ['coin-two']
+        try:
+            raise CoinGeckoRequestBlocked("private API key", reason="budget_exhausted")
+        except CoinGeckoRequestBlocked as error:
+            raise MonitoringMarketDataError("private data") from error
+
+    adapter = SharedCacheMonitoringProvider(SimpleNamespace(fetch_market_data_batch=blocked))
+    targets = [MonitoringTarget(symbol='ONE', coin_id='coin-one'),
+               MonitoringTarget(symbol='TWO', coin_id='coin-two')]
+    assert adapter.fetch_market_data_batch(targets) == {'ONE': cached}
+    cache_write.assert_not_called()
+    assert "reason=budget_exhausted cached=1 missing=1" in caplog.text
+    assert "private API key" not in caplog.text
+    assert "private data" not in caplog.text
+
+
+def test_partial_sample_does_not_report_full_recovery(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    reader, provider, runtime = make()
+    original = provider.fetch_market_data_batch
+    provider.fetch_market_data_batch = lambda targets: original(targets[:1])
+    assert runtime.run_once() == 2
+    provider.fetch_market_data_batch = original
+    # One asset may be newly observed, but the other is still a duplicate.
+    assert runtime.run_once() == 1
+    assert "market samples recovered" not in caplog.text
+    provider.stamp = '2026-11-27T08:01:00Z'
+    assert runtime.run_once() == 3
+    assert "Individual monitoring market samples recovered. assets=2" in caplog.text

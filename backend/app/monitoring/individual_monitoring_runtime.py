@@ -12,6 +12,7 @@ from app.monitoring.monitoring_state import MonitoringState
 from app.monitoring.monitoring_observation_builder import build_monitoring_observation
 
 from app.monitoring.individual_monitoring_intent import MonitoringIntent, interpret_observation
+from app.services.coingecko_request_coordinator import coingecko_failure_reason
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,7 @@ class IndividualMonitoringRuntime:
         self._states = {}
         self._snapshot = MappingProxyType({})
         self._interpretations = MappingProxyType({})
+        self._market_outage = False
 
     @property
     def snapshot(self):
@@ -123,13 +125,18 @@ class IndividualMonitoringRuntime:
         ids = sorted({asset.coin_id for asset in assets})
         self._states = {key: state for key, state in self._states.items() if key in ids}
         fresh = set()
+        available = set()
         for start in range(0, len(ids), self.batch_size):
             group = ids[start:start + self.batch_size]
             targets = [MonitoringTarget(symbol=key.upper(), coin_id=key) for key in group]
             try:
                 payload = self.provider.fetch_market_data_batch(targets)
-            except Exception:
-                logger.warning('Individual monitoring market batch unavailable.')
+            except Exception as error:
+                self._market_outage = True
+                logger.warning(
+                    'Individual monitoring market batch unavailable. reason=%s targets=%d',
+                    coingecko_failure_reason(error), len(group),
+                )
                 continue
             for target in targets:
                 key = target.coin_id
@@ -146,12 +153,21 @@ class IndividualMonitoringRuntime:
                         continue
                     observation = build_monitoring_observation(target, data)
                     state = self._states.get(key, MonitoringState(target=target))
+                    available.add(key)
                     if state.current_observation is not None and timestamp <= state.current_observation.observed_at:
                         continue
                     self._states[key] = state.observe(observation)
                     fresh.add(key)
                 except (ValueError, TypeError, AttributeError, OverflowError):
                     continue
+        if not ids:
+            self._market_outage = False
+        elif len(available) < len(ids):
+            # Includes partial cache fallback or missing/invalid market samples.
+            self._market_outage = True
+        if self._market_outage and ids and len(fresh) == len(ids):
+            logger.info('Individual monitoring market samples recovered. assets=%d', len(fresh))
+            self._market_outage = False
         # This snapshot is internal only; user-facing access must reauthorize.
         self._snapshot = MappingProxyType({(a.uid, a.coin_id): self._states[a.coin_id]
                                            for a in assets if a.coin_id in fresh})

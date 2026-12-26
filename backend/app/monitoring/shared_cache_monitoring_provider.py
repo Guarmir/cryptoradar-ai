@@ -1,9 +1,14 @@
 """Reuse fresh canonical market samples in the individual monitoring runtime."""
 from contextlib import ExitStack
 from datetime import datetime
+import logging
 import math
 
 from app.monitoring.coingecko_monitoring_market_data_provider import MonitoringMarketDataError
+from app.services.coingecko_request_coordinator import coingecko_failure_reason
+
+
+logger = logging.getLogger(__name__)
 
 
 def _usable(data, coin_id):
@@ -52,9 +57,13 @@ class SharedCacheMonitoringProvider:
             if missing:
                 try:
                     payload = self._provider.fetch_market_data_batch(missing)
-                except MonitoringMarketDataError:
+                except MonitoringMarketDataError as error:
                     if not result:
                         raise
+                    logger.warning(
+                        "Individual monitoring partial market batch unavailable. reason=%s cached=%d missing=%d",
+                        coingecko_failure_reason(error), len(result), len(missing),
+                    )
                     payload = {}
                 for target in missing:
                     data = payload.get(target.symbol)
