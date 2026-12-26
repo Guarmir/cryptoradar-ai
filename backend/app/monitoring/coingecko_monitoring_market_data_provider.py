@@ -62,10 +62,11 @@ class CoinGeckoMonitoringMarketDataProvider(
     ) -> Any:
         try:
             return coingecko_request_coordinator.execute(
-                lambda: self._request_get(
+                lambda: self._request_config.get(
+                    self._request_get,
                     url,
                     params=params,
-                    headers=self._request_config.headers,
+                    include_default_headers=True,
                     timeout=self._timeout,
                 )
             )

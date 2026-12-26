@@ -84,7 +84,8 @@ class CoinGeckoEarlyMovementScannerMarketProvider:
     ]:
         try:
             response = coingecko_request_coordinator.execute(
-                lambda: self._request_get(
+                lambda: self._request_config.get(
+                    self._request_get,
                     self.MARKETS_URL,
                     params={
                         "vs_currency": "usd",
@@ -94,7 +95,7 @@ class CoinGeckoEarlyMovementScannerMarketProvider:
                         "sparkline": "false",
                         "price_change_percentage": "24h",
                     },
-                    headers=self._request_config.headers,
+                    include_default_headers=True,
                     timeout=self._timeout,
                 )
             )

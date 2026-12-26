@@ -72,7 +72,8 @@ class ExtremeMovementMarketProvider:
         ):
             try:
                 response = coingecko_request_coordinator.execute(
-                    lambda page=page: self._request_get(
+                    lambda page=page: self._request_config.get(
+                        self._request_get,
                         CoinGeckoEarlyMovementScannerMarketProvider.MARKETS_URL,
                         params={
                             "vs_currency": "usd",
@@ -82,7 +83,7 @@ class ExtremeMovementMarketProvider:
                             "sparkline": "false",
                             "price_change_percentage": "24h",
                         },
-                        headers=self._request_config.headers,
+                        include_default_headers=True,
                         timeout=self._timeout,
                     )
                 )
