@@ -1,3 +1,5 @@
+from functools import partial
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -5,6 +7,7 @@ from app.ai.radar_ai_router import (
     create_radar_ai_router,
 )
 from app.monitoring.individual_alert_retention import alert_retention_lifespan
+from app.early_movement.extreme_movement.radar_quote_refresh import radar_quote_lifespan
 from app.services.routes.access_router import (
     create_access_router,
 )
@@ -38,7 +41,7 @@ from app.services.routes.individual_alert_history_router import create_individua
 app = FastAPI(
     title="CryptoRadar AI",
     version="2.1.0",
-    lifespan=alert_retention_lifespan,
+    lifespan=partial(radar_quote_lifespan, base_lifespan=alert_retention_lifespan),
 )
 
 app.add_middleware(
