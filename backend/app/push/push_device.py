@@ -13,6 +13,8 @@ class PushDevice:
     firebase_installation_id: Optional[
         str
     ] = None
+    # Derived by the individual delivery store; does not imply opt-out.
+    token_rejected: bool = False
 
     def __post_init__(
         self,

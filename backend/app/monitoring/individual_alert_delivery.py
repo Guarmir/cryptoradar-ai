@@ -84,6 +84,9 @@ class PostgreSQLIndividualAlertStore:
         ), eligible AS (
             SELECT d.installation_id, d.fcm_token, d.platform, d.enabled,
                    d.firebase_installation_id, r.rn,
+                   COALESCE(d.rejected_fcm_token_hash =
+                       encode(sha256(convert_to(d.fcm_token, 'UTF8')), 'hex'),
+                       FALSE) AS token_rejected,
                    EXISTS (SELECT 1 FROM cryptoradar_subscription_installation_grants g
                      JOIN cryptoradar_google_play_subscriptions s
                        ON s.scope_key = g.subscription_scope
@@ -110,7 +113,7 @@ class PostgreSQLIndividualAlertStore:
                   ON oo.scope_key = other.scope_key AND oo.installation_id = other.installation_id
                 WHERE other.scope_key = d.scope_key AND other.fcm_token = d.fcm_token
                   AND other.installation_id <> d.installation_id)
-        ) SELECT installation_id, fcm_token, platform, enabled, firebase_installation_id
+        ) SELECT installation_id, fcm_token, platform, enabled, firebase_installation_id, token_rejected
           FROM eligible WHERE CASE WHEN pro THEN %s AND rn <= %s
                                      ELSE %s AND rn <= %s END
           ORDER BY installation_id'''
@@ -163,6 +166,21 @@ class PostgreSQLIndividualAlertStore:
             append_alert_event(cur, scope_key=self.scope, uid=asset.uid, event=event)
             return devices
 
+    def mark_invalid_destination(self, device):
+        # Compare the exact attempted token, not just the installation ID:
+        # a concurrent authenticated rotation must remain usable.
+        with self._connect() as conn, conn.cursor() as cur:
+            if self.factory is None:
+                cur.execute("SET LOCAL statement_timeout = '10s'")
+            cur.execute("""UPDATE cryptoradar_push_devices
+                SET rejected_fcm_token_hash =
+                    encode(sha256(convert_to(fcm_token, 'UTF8')), 'hex')
+                WHERE scope_key = %s AND installation_id = %s
+                  AND fcm_token = %s
+                  AND rejected_fcm_token_hash IS DISTINCT FROM
+                      encode(sha256(convert_to(fcm_token, 'UTF8')), 'hex')""",
+                (self.reader.push_scope, device.installation_id, device.fcm_token))
+
     def record_push_outcome(self, asset, event, accepted):
         with self._connect() as conn, conn.cursor() as cur:
             if self.factory is None:
@@ -211,17 +229,32 @@ class IndividualAlertDelivery:
                   **({'event_id': str(event.event_id)} if event is not None else {})})
         delivered = 0
         failures = Counter()
+        skipped_rejected = 0
         # Never retry a reserved destination in this cycle. An ambiguous
         # transport failure could already have been accepted by Firebase.
         for device in _eligible_devices(devices):
+            # Keep authorized destinations eligible for history/reservation,
+            # but do not send again to a known rejected token.
+            if device.token_rejected:
+                skipped_rejected += 1
+                continue
             try:
                 result = self.sender.send(device=device, message=message)
                 if result.delivered:
                     delivered += 1
                 else:
                     failures[_failure_reason(result)] += 1
+                    if (getattr(result, 'invalid_token', False) is True
+                            and getattr(result, 'error_code', None) == 'invalid_destination'):
+                        try:
+                            self.store.mark_invalid_destination(device)
+                        except Exception:
+                            logger.warning('Individual alert destination invalidation unavailable.')
             except Exception:
                 failures['sender_exception'] += 1
+        if skipped_rejected:
+            logger.info('Individual alert push skipped. reason=quarantined_destination skipped=%d',
+                        skipped_rejected)
         for reason, count in sorted(failures.items()):
             logger.warning(
                 'Individual alert send unavailable. reason=%s failed=%d accepted=%d',
