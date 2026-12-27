@@ -7,7 +7,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from app.billing.subscription_lifecycle import (
-    ACK, PRODUCT, SubscriptionLifecycle, eligible_snapshot, retain_token,
+    ACK, PRODUCT, INITIAL_REFRESH_DELAY_SECONDS, SubscriptionLifecycle, eligible_snapshot, retain_token,
 )
 
 NOW = datetime(2026, 11, 26, tzinfo=timezone.utc)
@@ -50,6 +50,30 @@ def test_retain_encrypted_only():
     assert TOKEN not in repr(params)
     assert cipher.decrypt(params[4].encode()).decode() == TOKEN
     assert 'firebase_auth_uid = EXCLUDED.firebase_auth_uid' in sql
+
+
+def test_new_grant_delays_first_refresh_until_acknowledgement_can_finish():
+    cursor = Mock()
+    cursor.fetchone.return_value = (DIGEST,)
+    retain_token(cursor, scope='scope', package='pkg', uid=UID, token=TOKEN,
+                 cipher=Fernet(Fernet.generate_key()))
+    sql, params = cursor.execute.call_args.args
+    assert 'encrypted_token, next_check_at)' in ' '.join(sql.split())
+    assert "clock_timestamp()+(%s * INTERVAL '1 second')" in sql
+    assert params[-1] == INITIAL_REFRESH_DELAY_SECONDS == 90
+    assert 'installation_grants' not in sql
+    assert 'valid_until' not in sql
+
+
+def test_grant_retry_defers_due_refresh_but_preserves_later_schedule():
+    cursor = Mock()
+    cursor.fetchone.return_value = (DIGEST,)
+    retain_token(cursor, scope='scope', package='pkg', uid=UID, token=TOKEN,
+                 cipher=Fernet(Fernet.generate_key()))
+    sql, params = cursor.execute.call_args.args
+    assert 'next_check_at = GREATEST(r.next_check_at, EXCLUDED.next_check_at)' in sql
+    assert 'WHERE r.firebase_auth_uid = EXCLUDED.firebase_auth_uid' in sql
+    assert params[-1] == INITIAL_REFRESH_DELAY_SECONDS
 
 
 def test_retain_wrong_owner_fails():

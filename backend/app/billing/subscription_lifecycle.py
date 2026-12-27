@@ -6,6 +6,10 @@ from hmac import compare_digest
 
 PRODUCT = 'cryptoradar_pro_monthly'
 ACK = 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
+# Allow the synchronous grant/acknowledgement handshake to finish before
+# the refresh worker evaluates the retained token. Pending purchases still
+# cannot renew access in eligible_snapshot.
+INITIAL_REFRESH_DELAY_SECONDS = 90
 STATES = ('SUBSCRIPTION_STATE_ACTIVE', 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
           'SUBSCRIPTION_STATE_CANCELED')
 
@@ -16,16 +20,24 @@ def token_cipher():
 
 
 def retain_token(cursor, *, scope, package, uid, token, cipher):
-    """Call inside the successful grant transaction only; no plaintext in SQL."""
+    """Retain a token atomically with the grant, but defer its first refresh.
+
+    An immediate worker check can revoke a still-pending grant before the
+    synchronous acknowledgement can verify that access was fulfilled. The
+    same protection applies to retries of the grant; never move an already
+    scheduled later check earlier. The grant expiry itself is unchanged.
+    """
     digest = sha256(token.encode('utf-8')).hexdigest()
     encrypted = cipher.encrypt(token.encode('utf-8')).decode('ascii')
     cursor.execute('''INSERT INTO cryptoradar_subscription_refresh_tokens AS r
-        (subscription_scope, package_name, purchase_token_hash, firebase_auth_uid, encrypted_token)
-        VALUES (%s,%s,%s,%s,%s)
+        (subscription_scope, package_name, purchase_token_hash, firebase_auth_uid, encrypted_token,
+         next_check_at)
+        VALUES (%s,%s,%s,%s,%s,clock_timestamp()+(%s * INTERVAL '1 second'))
         ON CONFLICT (subscription_scope, package_name, purchase_token_hash)
-        DO UPDATE SET encrypted_token = EXCLUDED.encrypted_token
+        DO UPDATE SET encrypted_token = EXCLUDED.encrypted_token,
+                      next_check_at = GREATEST(r.next_check_at, EXCLUDED.next_check_at)
         WHERE r.firebase_auth_uid = EXCLUDED.firebase_auth_uid
-        RETURNING purchase_token_hash''', (scope, package, digest, uid, encrypted))
+        RETURNING purchase_token_hash''', (scope, package, digest, uid, encrypted, INITIAL_REFRESH_DELAY_SECONDS))
     if cursor.fetchone() is None:
         raise ValueError('Refresh ownership mismatch.')
 
