@@ -195,7 +195,8 @@ def test_negative_snapshot_updates_stored_status_and_revokes(changes):
     assert params == (verified.state, verified.acknowledgement_state,
                       verified.expires_at, 'scope', 'pkg', DIGEST, UID, PRODUCT)
     assert 'LEAST(valid_until,NOW())' in calls[2][0]
-    assert calls[3][1][0] == 300
+    expected_delay = 15 if changes == {'expires_at': NOW - timedelta(seconds=1)} else 300
+    assert calls[3][1][0] == expected_delay
     conn.commit.assert_called_once()
 
 
@@ -271,3 +272,35 @@ def test_linked_refresh_database_failure_rolls_back(monkeypatch):
     assert 'installation_grants' not in repr(queries(cursor))
     conn.rollback.assert_called_once()
     conn.commit.assert_not_called()
+
+
+@pytest.mark.parametrize('remaining,delay', [(193, 193), (1.5, 2), (0.1, 1), (600, 300)])
+def test_refresh_schedules_at_validated_expiry_or_normal_interval(remaining, delay):
+    expiry = NOW + timedelta(seconds=remaining)
+    service, conn, cursor, _ = subject(verified=snapshot(expires_at=expiry))
+    assert service.refresh_one() == 'renewed'
+    calls = queries(cursor)
+    assert calls[2][1][0] == expiry
+    assert "LEAST(%s, NOW()+INTERVAL '15 minutes')" in calls[2][0]
+    assert calls[3][1][0] == delay
+    assert 'clock_timestamp()' in calls[3][0]
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize('elapsed,ack,state,stored,delay', [
+    (1, ACK, 'SUBSCRIPTION_STATE_ACTIVE', True, 15),
+    (120, ACK, 'SUBSCRIPTION_STATE_ACTIVE', True, 15),
+    (121, ACK, 'SUBSCRIPTION_STATE_ACTIVE', True, 300),
+    (1, ACK, 'SUBSCRIPTION_STATE_EXPIRED', True, 300),
+    (1, 'ACKNOWLEDGEMENT_STATE_PENDING', 'SUBSCRIPTION_STATE_ACTIVE', True, 300),
+    (1, ACK, 'SUBSCRIPTION_STATE_ACTIVE', False, 300),
+])
+def test_renewal_transition_rechecks_without_extending_access(elapsed, ack, state, stored, delay):
+    verified = snapshot(expires_at=NOW-timedelta(seconds=elapsed),
+                        acknowledgement_state=ack, state=state)
+    service, conn, cursor, _ = subject(verified=verified, missing_subscription=not stored)
+    assert service.refresh_one() == 'revoked'
+    calls = queries(cursor)
+    assert 'LEAST(valid_until,NOW())' in calls[2][0]
+    assert calls[3][1][0] == delay
+    conn.commit.assert_called_once()

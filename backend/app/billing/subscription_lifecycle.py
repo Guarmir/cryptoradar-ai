@@ -3,6 +3,7 @@ import os
 from datetime import datetime, timezone
 from hashlib import sha256
 from hmac import compare_digest
+from math import ceil
 
 PRODUCT = 'cryptoradar_pro_monthly'
 ACK = 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
@@ -10,6 +11,9 @@ ACK = 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
 # the refresh worker evaluates the retained token. Pending purchases still
 # cannot renew access in eligible_snapshot.
 INITIAL_REFRESH_DELAY_SECONDS = 90
+REFRESH_INTERVAL_SECONDS = 300
+RENEWAL_RETRY_SECONDS = 15
+RENEWAL_RETRY_WINDOW_SECONDS = 120
 STATES = ('SUBSCRIPTION_STATE_ACTIVE', 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
           'SUBSCRIPTION_STATE_CANCELED')
 
@@ -120,7 +124,8 @@ class SubscriptionLifecycle:
                         (self.scope, previous_hash, digest, uid, self.package, PRODUCT))
                     relation = cursor.fetchone()
                     linked_verified = bool(relation and relation[0] is True)
-                eligible = eligible_snapshot(verified, uid, self.now(), linked_verified=linked_verified)
+                observed_at = self.now()
+                eligible = eligible_snapshot(verified, uid, observed_at, linked_verified=linked_verified)
                 # Persist trustworthy negative snapshots too. A mismatched account,
                 # product or linked token is not evidence about this stored purchase.
                 # Never refresh the snapshot from incomplete or malformed metadata.
@@ -135,6 +140,7 @@ class SubscriptionLifecycle:
                     and isinstance(verified.expires_at, datetime)
                     and verified.expires_at.utcoffset() is not None
                 )
+                stored = False
                 if trusted_snapshot:
                     cursor.execute('''UPDATE cryptoradar_google_play_subscriptions
                         SET subscription_state=%s, acknowledgement_state=%s, expires_at=%s, verified_at=NOW()
@@ -160,7 +166,21 @@ class SubscriptionLifecycle:
                         SET valid_until=LEAST(valid_until,NOW())
                         WHERE subscription_scope=%s AND purchase_token_hash=%s AND firebase_auth_uid=%s''',
                         (self.scope, digest, uid))
-                self._schedule(cursor, digest, 300)
+                delay = REFRESH_INTERVAL_SECONDS
+                if eligible:
+                    # Revalidate at the verified expiry rather than a full interval
+                    # later. No grant is extended beyond the verified expiry.
+                    remaining = (verified.expires_at - self.now()).total_seconds()
+                    delay = max(1, min(REFRESH_INTERVAL_SECONDS, ceil(remaining)))
+                elif (trusted_snapshot and stored
+                      and verified.state == 'SUBSCRIPTION_STATE_ACTIVE'
+                      and verified.acknowledgement_state == ACK):
+                    # A renewal may still be propagating. Access stays revoked;
+                    # only the next verification is accelerated for a bounded window.
+                    age = (self.now() - verified.expires_at).total_seconds()
+                    if 0 <= age <= RENEWAL_RETRY_WINDOW_SECONDS:
+                        delay = RENEWAL_RETRY_SECONDS
+                self._schedule(cursor, digest, delay)
                 connection.commit()
                 return 'renewed' if eligible else 'revoked'
         except Exception:
@@ -171,7 +191,7 @@ class SubscriptionLifecycle:
 
     def _schedule(self, cursor, digest, seconds):
         cursor.execute('''UPDATE cryptoradar_subscription_refresh_tokens
-            SET next_check_at=NOW()+(%s * INTERVAL '1 second')
+            SET next_check_at=clock_timestamp()+(%s * INTERVAL '1 second')
             WHERE subscription_scope=%s AND package_name=%s AND purchase_token_hash=%s''',
             (seconds, self.scope, self.package, digest))
 
