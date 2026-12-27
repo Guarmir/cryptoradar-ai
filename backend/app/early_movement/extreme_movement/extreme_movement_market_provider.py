@@ -111,6 +111,9 @@ class ExtremeMovementMarketProvider:
                 )
 
                 if asset is not None:
+                    CoinGeckoEarlyMovementScannerMarketProvider._publish_market_quote(
+                        item, asset.coin_id,
+                    )
                     assets_by_id.setdefault(asset.coin_id, asset)
 
         return tuple(assets_by_id.values())

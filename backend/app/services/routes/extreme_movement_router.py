@@ -16,13 +16,18 @@ from app.early_movement.extreme_movement.postgresql_extreme_movement_active_stor
 )
 
 
+# Only the read-only radar quote may use this longer cache residence time.
+# Freshness remains bounded by the original provider timestamp below.
+RADAR_QUOTE_CACHE_TTL = 5 * 60
+
+
 def _cached_quote(coin_id, now):
     """Read only; never trigger a provider request or renew a cache timestamp."""
     unavailable = {"market_price": None, "market_price_at": None}
     try:
         market = market_data_service.get_cached(
             market_data_service.market_cache, coin_id,
-            market_data_service.MARKET_TTL,
+            RADAR_QUOTE_CACHE_TTL,
         )
         if not isinstance(market, dict) or market.get("id") != coin_id:
             return unavailable

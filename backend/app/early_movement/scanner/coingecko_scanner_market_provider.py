@@ -1,4 +1,6 @@
+import logging
 import math
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import requests
@@ -17,6 +19,9 @@ from app.services.coingecko_request_coordinator import (
 from app.services.coingecko_request_runtime import (
     coingecko_request_coordinator,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class EarlyMovementScannerDataError(
@@ -128,6 +133,7 @@ class CoinGeckoEarlyMovementScannerMarketProvider:
             )
 
             if asset is not None:
+                self._publish_market_quote(item, asset.coin_id)
                 assets.append(
                     asset,
                 )
@@ -140,6 +146,37 @@ class CoinGeckoEarlyMovementScannerMarketProvider:
         return tuple(
             assets,
         )
+
+    @staticmethod
+    def _publish_market_quote(item: Any, coin_id: str) -> None:
+        """Share the raw USD quote, without deriving it from a radar observation.
+
+        This is a best-effort cache update, not a network request. The source
+        timestamp is preserved; repeated or older quotes never renew the cache.
+        """
+        if not isinstance(item, dict) or item.get("id") != coin_id:
+            return
+        price = item.get("current_price")
+        at = _quote_timestamp(item)
+        if (type(price) not in (int, float) or not math.isfinite(price)
+                or price <= 0 or at is None):
+            return
+        now = datetime.now(timezone.utc)
+        if not timedelta(0) <= now - at < timedelta(minutes=5):
+            return
+        try:
+            # Lazy import avoids coupling provider initialization to market services.
+            from app.services import market_data_service as market
+
+            with market._get_market_lock(coin_id):
+                existing = market.market_cache.get(coin_id, {}).get("data")
+                previous_at = _quote_timestamp(existing)
+                if previous_at is not None and previous_at >= at:
+                    return
+                market.set_cached(market.market_cache, coin_id, dict(item))
+        except Exception:
+            # A cache failure must not interrupt the existing scanner cycle.
+            logger.debug("Scanner shared market quote cache update failed.")
 
     @staticmethod
     def _build_asset(
@@ -237,6 +274,19 @@ class CoinGeckoEarlyMovementScannerMarketProvider:
                 "Falha ao buscar universo de mercado. "
                 f"HTTP {status_code}."
             )
+
+
+def _quote_timestamp(item: Any) -> Optional[datetime]:
+    if not isinstance(item, dict):
+        return None
+    timestamp = item.get("last_updated")
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        return at if at.utcoffset() is not None else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def _positive_float(
