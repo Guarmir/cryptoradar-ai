@@ -65,6 +65,8 @@ class PostgreSQLIndividualAlertStore:
             return None if row is None else (IndividualAlertSettings(*row[:2]), *row[2:])
 
     def recipients(self, asset):
+        # Individual alerts follow the monitored asset quota, independently of
+        # the general automatic market alert entitlement.
         # Fresh per-installation grant and rank, not a cached account entitlement.
         # Deny any ambiguous owned token, even when the other registration is disabled.
         with self._connect() as conn, conn.cursor() as cur:
@@ -114,13 +116,12 @@ class PostgreSQLIndividualAlertStore:
                 WHERE other.scope_key = d.scope_key AND other.fcm_token = d.fcm_token
                   AND other.installation_id <> d.installation_id)
         ) SELECT installation_id, fcm_token, platform, enabled, firebase_installation_id, token_rejected
-          FROM eligible WHERE CASE WHEN pro THEN %s AND rn <= %s
-                                     ELSE %s AND rn <= %s END
+          FROM eligible WHERE CASE WHEN pro THEN rn <= %s
+                                     ELSE rn <= %s END
           ORDER BY installation_id'''
         params = (self.scope, asset.uid, self.reader.subscription_scope, self.reader.package,
              self.reader.push_scope, asset.uid, asset.coin_id, asset.intent, asset.side,
-             self.config.pro.automatic_market_alerts, self.config.pro.monitored_asset_limit,
-             self.config.free.automatic_market_alerts, self.config.free.monitored_asset_limit)
+             self.config.pro.monitored_asset_limit, self.config.free.monitored_asset_limit)
         if review is not None:
             query = query.replace(') AS pro', ') OR o.firebase_auth_uid = %s AS pro', 1)
             params = params[:4] + (review,) + params[4:]

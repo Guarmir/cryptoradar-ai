@@ -124,7 +124,7 @@ def test_recipients_scoped_and_reauthorized(database):
                    's.expires_at > NOW()', 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED',
                    'other.fcm_token = d.fcm_token', 'NOT EXISTS', 'rn <= %s'):
         assert clause in sql
-    assert params == ('watch','account-a','sub','pkg','push','account-a','bitcoin','position','long',True,10,False,1)
+    assert params == ('watch','account-a','sub','pkg','push','account-a','bitcoin','position','long',10,1)
 
 
 @pytest.mark.parametrize('kind,seconds,column', [('regular',900,'last_regular_alert_at'), ('emergency',300,'last_emergency_alert_at')])

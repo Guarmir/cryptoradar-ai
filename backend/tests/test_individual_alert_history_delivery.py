@@ -232,4 +232,4 @@ def test_recipients_returns_rejection_status_without_removing_authorization(db):
     assert 'firebase_installation_id, token_rejected' in sql
     assert 'd.enabled' in sql and 'g.valid_until > NOW()' in sql
     assert params == ('watch', 'account-a', 'sub', 'pkg', 'push', 'account-a',
-                      'bitcoin', 'position', 'long', True, 10, False, 1)
+                      'bitcoin', 'position', 'long', 10, 1)
